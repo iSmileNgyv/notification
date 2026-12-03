@@ -1,0 +1,6 @@
+bin/
+obj/
+data/
+node_modules/
+.env*
+appsettings.Local.json

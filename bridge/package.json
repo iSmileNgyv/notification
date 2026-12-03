@@ -1,0 +1,17 @@
+{
+  "name": "notifications-whatsapp-bridge",
+  "private": true,
+  "type": "module",
+  "description": "Şəxsi WhatsApp hesabı ilə mesaj göndərən körpü: sessiya diskdə qalır, Notifications daxili HTTP ilə danışır.",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "@hapi/boom": "^10.0.1",
+    "@whiskeysockets/baileys": "^6.7.9",
+    "express": "^4.21.2",
+    "pino": "^9.5.0",
+    "qrcode": "^1.5.4"
+  }
+}

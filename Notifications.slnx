@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="src/Notifications.Core/Notifications.Core.csproj" />
+  <Project Path="src/Notifications.Host/Notifications.Host.csproj" />
+  <Project Path="tests/Notifications.Tests/Notifications.Tests.csproj" />
+</Solution>
