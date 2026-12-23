@@ -109,13 +109,17 @@ internal sealed class ServiceConfiguration
                 item["Address"], bool.TryParse(item["Polling"], out var polling) && polling, item["Session"]))
             .Where(item => item.Id.Length > 0 && item.Channel.Length > 0).ToArray();
         snapshot = BuildSnapshot([]);
-        PublicUrl = (configuration["Notifications:PublicUrl"] ?? "http://localhost:5090").TrimEnd('/');
+        PublicUrl = (configuration["Notifications:PublicBaseUrl"] ?? configuration["Notifications:PublicUrl"] ?? "http://localhost:5090").TrimEnd('/');
+        PublicPath = Uri.TryCreate(PublicUrl, UriKind.Absolute, out var publicUri)
+            ? publicUri.AbsolutePath.TrimEnd('/')
+            : "";
         SigningKey = configuration["Notifications:SigningKey"] ??
             throw new InvalidOperationException("Set Notifications:SigningKey (at least 32 characters).");
     }
 
     public ChannelAccount[] Accounts => snapshot.Accounts;
     public string PublicUrl { get; }
+    public string PublicPath { get; }
     public string SigningKey { get; }
 
     public ChannelAccount? Account(string id) =>

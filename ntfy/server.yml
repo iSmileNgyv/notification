@@ -1,5 +1,6 @@
 # Self-hosted ntfy configuration for ISO Notifications (D171)
-base-url: "https://ntfy.iso.com.az"
+# Single-domain layout: root `/` -> ntfy, `/api/*` -> Notifications.Host
+base-url: "https://notification.iso.com.az"
 listen-http: ":80"
 behind-proxy: true
 

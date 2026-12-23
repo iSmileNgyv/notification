@@ -485,6 +485,72 @@ public sealed class PostgresTests
     }
 
     [PostgresFact]
+    public async Task PublicSubpathPreservesApiPrefixInActionAndEmailVerifyUrlsAndFormsAsync()
+    {
+        var ct = TestContext.Token;
+        await using var database = await TestDatabase.CreateAsync(ct);
+        using var env = new TestEnvironmentVariables(database.Connection, database.Path, includeEmail: true, includeNtfy: true,
+            publicBaseUrl: "https://notification.iso.com.az/api", ntfyPublicBaseUrl: "https://notification.iso.com.az");
+        var clock = new TestClock(new(2026, 11, 27, 12, 0, 0, TimeSpan.Zero));
+        var email = new CaptureTransport("email");
+        var ntfy = new CaptureTransport("ntfy", inlineButtons: true);
+        var callbacks = new ConcurrentQueue<(string Body, string Signature)>();
+        await using var app = new TestHost(clock, [email, ntfy], callbacks, (request, _) =>
+            Task.FromResult(request.RequestUri!.AbsolutePath == "/v1/account/token"
+                ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"token":"tk_ro_subpath"}""") }
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"success":true}""") }));
+        using var client = app.CreateClient();
+
+        using var reg = await SendAsync(client, HttpMethod.Put, "/v1/systems/aihub",
+            new { callback_url = "http://owner.test/aihub", callback_secret = PolicyTests.TestKey }, "aihub", ct);
+        Assert.Equal(HttpStatusCode.NoContent, reg.StatusCode);
+        using var cat = await SendAsync(client, HttpMethod.Put, "/v1/systems/aihub/events",
+            new[] { new { key = "approval.needed", priority = "urgent", default_channels = NtfyDefaultChannels } }, "aihub", ct);
+        Assert.Equal(HttpStatusCode.NoContent, cat.StatusCode);
+
+        // Email verify link and HTML form must keep /api prefix.
+        using var emailLink = await SendAsync(client, HttpMethod.Post, "/v1/me/channels",
+            new { channel = "email", address = "user@example.com", account_id = "email-main" }, null, ct);
+        Assert.Equal(HttpStatusCode.Created, emailLink.StatusCode);
+        var emailBindId = (await ReadAsync(emailLink, ct)).Str("binding_id")!;
+        await UntilAsync(() => Task.FromResult(email.Messages.Any(m => m.Account == "email-main")));
+        var emailBody = email.Messages.Single().Message.Text;
+        var verifyMatch = System.Text.RegularExpressions.Regex.Match(emailBody, @"https://notification\.iso\.com\.az/api(/v1/integrations/email/verify/[^ \r\n]+)");
+        Assert.True(verifyMatch.Success, $"Expected /api verify URL, got: {emailBody}");
+
+        using var verifyPage = await client.GetAsync(verifyMatch.Groups[1].Value, ct);
+        Assert.Equal(HttpStatusCode.OK, verifyPage.StatusCode);
+        var verifyHtml = await verifyPage.Content.ReadAsStringAsync(ct);
+        Assert.Contains($"action=\"/api/v1/integrations/email/verify/{emailBindId}\"", verifyHtml, StringComparison.Ordinal);
+
+        // ntfy deep link uses root domain (no /api), while action URL and HTML form keep /api prefix.
+        using var ntfyLink = await SendAsync(client, HttpMethod.Post, "/v1/me/channels", new { channel = "ntfy" }, null, ct);
+        Assert.Equal(HttpStatusCode.Created, ntfyLink.StatusCode);
+        var ntfyLinkBody = await ReadAsync(ntfyLink, ct);
+        Assert.Equal($"ntfy://notification.iso.com.az/{ntfyLinkBody.Str("topic")}", ntfyLinkBody.Str("deep_link"));
+
+        using var sent = await SendAsync(client, HttpMethod.Post, "/v1/notifications", new
+        {
+            @event = "approval.needed",
+            recipient = new { user_id = "user-1" },
+            content = new { title = "Approve", body = "Check subpath" },
+            expires_at = clock.GetUtcNow().AddHours(1),
+            actions = new[] { new { id = "approval_approve", label = new { az = "Təsdiqlə", en = "Approve" }, requires_confirmation = true } }
+        }, "aihub", ct, "subpath-action-1");
+        Assert.Equal(HttpStatusCode.Accepted, sent.StatusCode);
+
+        await UntilAsync(() => Task.FromResult(ntfy.Messages.Any(m => m.Message.Title == "Approve")));
+        var actionUrl = ntfy.Messages.Single(m => m.Message.Title == "Approve").Message.Buttons[0].Data!;
+        Assert.StartsWith("https://notification.iso.com.az/api/v1/actions/", actionUrl, StringComparison.Ordinal);
+        var tokenPath = actionUrl["https://notification.iso.com.az/api".Length..];
+
+        using var actionPage = await client.GetAsync(tokenPath, ct);
+        Assert.Equal(HttpStatusCode.OK, actionPage.StatusCode);
+        var actionHtml = await actionPage.Content.ReadAsStringAsync(ct);
+        Assert.Contains($"action=\"/api{tokenPath}\"", actionHtml, StringComparison.Ordinal);
+    }
+
+    [PostgresFact]
     public async Task AdminAccountsCrudEncryptsSecretsAndWhatsAppQrProxyEnforcesAdminAuthzAsync()
     {
         var ct = TestContext.Token;
@@ -681,11 +747,14 @@ public sealed class PostgresTests
     {
         private readonly Dictionary<string, string?> previous = [];
 
-        public TestEnvironmentVariables(string database, string directory, bool includeEmail = false, bool includeNtfy = false)
+        public TestEnvironmentVariables(string database, string directory, bool includeEmail = false, bool includeNtfy = false,
+            string? publicBaseUrl = null, string? ntfyPublicBaseUrl = null)
         {
             Set("ConnectionStrings__notifications", database);
             Set("Notifications__SigningKey", PolicyTests.TestKey);
             Set("Notifications__EncryptionKey", PolicyTests.TestKey);
+            if (publicBaseUrl is not null) Set("Notifications__PublicBaseUrl", publicBaseUrl);
+            if (ntfyPublicBaseUrl is not null) Set("Ntfy__PublicBaseUrl", ntfyPublicBaseUrl);
             Set("Notifications__KeyPath", Path.Combine(directory, "keys"));
             Set("Notifications__StoragePath", Path.Combine(directory, "files"));
             Set("Notifications__Roles", "Api,Worker");
@@ -713,8 +782,9 @@ public sealed class PostgresTests
                 var key = FormattableString.Invariant($"Notifications__Accounts__{nextAccount++}__");
                 Set(key + "Id", "ntfy-main");
                 Set(key + "Channel", "ntfy");
-                Set(key + "Address", "https://ntfy.iso.com.az");
+                Set(key + "Address", ntfyPublicBaseUrl ?? "https://ntfy.iso.com.az");
                 Set("Channels__ntfy-main__Url", "https://ntfy.iso.com.az");
+                if (ntfyPublicBaseUrl is not null) Set("Channels__ntfy-main__PublicBaseUrl", ntfyPublicBaseUrl);
                 Set("Channels__ntfy-main__Token", "ntfy-test-token");
             }
         }

@@ -349,6 +349,26 @@ public sealed class PolicyTests
     }
 
     [Fact]
+    public void PublicBaseUrlPreservesSubpathForAttachmentsAndFormPath()
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Notifications:SigningKey"] = TestKey,
+            ["Notifications:PublicBaseUrl"] = "https://notification.iso.com.az/api/"
+        }).Build();
+        var env = new TestEnvironment();
+        var serviceConfig = new ServiceConfiguration(config, env);
+        Assert.Equal("https://notification.iso.com.az/api", serviceConfig.PublicUrl);
+        Assert.Equal("/api", serviceConfig.PublicPath);
+
+        var clock = new TestClock(Now);
+        var attachments = new AttachmentService(new MemoryObjects(), new PrefixedIdGenerator(clock), clock,
+            serviceConfig, new FakeHttpFactory(), config, env);
+        var signed = attachments.SignedUrl(new StoredFile("file_123", "aihub", "a.pdf", "application/pdf", 10, Now.AddHours(1)));
+        Assert.StartsWith("https://notification.iso.com.az/api/v1/attachments/file_123?", signed, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void WebActionTokenBindsNoticeDeliveryActionUserAndIssuer()
     {
         var ids = new PrefixedIdGenerator(new TestClock(Now));

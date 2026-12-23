@@ -64,7 +64,8 @@ services:
       ASPNETCORE_HTTP_PORTS: "8080"
       ConnectionStrings__notifications: Host=notifications-db;Port=5432;Database=notifications;Username=notifications;Password=${NOTIFICATIONS_DB_PASSWORD}
       Authentication__Authority: ${NOTIFICATIONS_AUTH_AUTHORITY:-https://auth.iso.com.az/realms/iso}
-      Notifications__PublicUrl: ${NOTIFICATIONS_PUBLIC_URL:-https://notification.iso.com.az}
+      Notifications__PublicUrl: ${NOTIFICATIONS_PUBLIC_URL:-https://notification.iso.com.az/api}
+      Ntfy__PublicBaseUrl: ${NTFY_PUBLIC_BASE_URL:-https://notification.iso.com.az}
       Notifications__SigningKey: ${NOTIFICATIONS_SIGNING_KEY:?Set NOTIFICATIONS_SIGNING_KEY (>=32 chars)}
       Notifications__EncryptionKey: ${NOTIFICATIONS_ENCRYPTION_KEY:?Set NOTIFICATIONS_ENCRYPTION_KEY (>=32 chars)}
       Notifications__Roles: ${NOTIFICATIONS_ROLES:-Api,Worker}

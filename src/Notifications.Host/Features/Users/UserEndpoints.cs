@@ -65,17 +65,17 @@ internal static class UserEndpoints
         }).RequireRateLimiting("user-test");
     }
 
-    private static IResult ShowEmailConfirmation(string id, string code, HttpContext http)
+    private static IResult ShowEmailConfirmation(string id, string code, HttpContext http, ServiceConfiguration config)
     {
         if (id is not { Length: 31 } || code is not { Length: 32 } || !code.All(Uri.IsHexDigit))
             throw ApiProblem.Missing();
         http.Response.Headers.CacheControl = "no-store";
         http.Response.Headers.ContentSecurityPolicy = "default-src 'none'; form-action 'self'; frame-ancestors 'none'";
         http.Response.Headers["Referrer-Policy"] = "no-referrer";
-        var safeId = System.Net.WebUtility.HtmlEncode(id);
+        var safeAction = System.Net.WebUtility.HtmlEncode($"{config.PublicPath}/v1/integrations/email/verify/{id}");
         return Results.Content($"""
             <!doctype html><html lang="en"><meta charset="utf-8"><title>Confirm email</title>
-            <form method="post" action="/v1/integrations/email/verify/{safeId}">
+            <form method="post" action="{safeAction}">
             <input type="hidden" name="code" value="{code}"><button>Confirm email</button>
             </form></html>
             """, "text/html");

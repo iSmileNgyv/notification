@@ -16,7 +16,7 @@ internal sealed record VerifyLink(string Code);
 internal sealed record DirectSend(string AccountId, string Address, string Title, string Text, string? BindingId = null);
 
 internal sealed partial class LinkService(NotificationsDb db, QueueWriter queue, DatabaseLocks locks,
-    ServiceConfiguration configuration, IPrefixedIdGenerator ids, TimeProvider clock, NtfyTransport ntfy)
+    ServiceConfiguration configuration, IConfiguration rawConfig, IPrefixedIdGenerator ids, TimeProvider clock, NtfyTransport ntfy)
 {
     [GeneratedRegex("^\\+[1-9][0-9]{6,14}$")]
     private static partial Regex Phone();
@@ -161,7 +161,7 @@ internal sealed partial class LinkService(NotificationsDb db, QueueWriter queue,
     private async Task<IResult> StartNtfyAsync(string user, string issuer, ChannelAccount account, CancellationToken ct)
     {
         var credentials = configuration.Credentials(account);
-        var serverUrl = credentials["PublicUrl"] ?? credentials["Url"] ?? account.Address;
+        var serverUrl = credentials["PublicBaseUrl"] ?? credentials["PublicUrl"] ?? rawConfig["Ntfy:PublicBaseUrl"] ?? credentials["Url"] ?? account.Address;
         if (!Identity.WebLink(serverUrl) || !Uri.TryCreate(serverUrl, UriKind.Absolute, out var uri))
             throw ApiProblem.Invalid("ntfy_unconfigured");
 

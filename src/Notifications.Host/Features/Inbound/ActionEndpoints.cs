@@ -11,13 +11,13 @@ internal static class ActionEndpoints
     }
 
     private static async Task<IResult> PreviewAsync(string token, HttpContext http, ActionDispatchService dispatch,
-        CancellationToken ct)
+        ServiceConfiguration config, CancellationToken ct)
     {
         SetSecurityHeaders(http);
         var preview = await dispatch.PreviewWebAsync(token, ct);
         return preview.Status switch
         {
-            WebActionStatus.Ok => Results.Content(RenderPage(token, preview), "text/html; charset=utf-8"),
+            WebActionStatus.Ok => Results.Content(RenderPage(config.PublicPath, token, preview), "text/html; charset=utf-8"),
             WebActionStatus.Stale => Results.Content(
                 InboundService.Phrase(preview.Locale, "stale"), "text/plain; charset=utf-8", statusCode: 410),
             WebActionStatus.AlreadyUsed => Results.Content(
@@ -50,16 +50,17 @@ internal static class ActionEndpoints
         http.Response.Headers["Referrer-Policy"] = "no-referrer";
     }
 
-    private static string RenderPage(string token, WebActionPreview preview)
+    private static string RenderPage(string publicPath, string token, WebActionPreview preview)
     {
         var safeToken = Uri.EscapeDataString(token);
         var safeTitle = WebUtility.HtmlEncode(preview.Title ?? "Confirm action");
         var safeAction = WebUtility.HtmlEncode(preview.ActionLabel ?? "Confirm");
+        var safeFormAction = WebUtility.HtmlEncode($"{publicPath}/v1/actions/{safeToken}");
         return $"""
             <!doctype html><html lang="{WebUtility.HtmlEncode(preview.Locale)}"><meta charset="utf-8">
             <title>{safeTitle}</title>
             <h1>{safeTitle}</h1>
-            <form method="post" action="/v1/actions/{safeToken}">
+            <form method="post" action="{safeFormAction}">
             <button type="submit">{safeAction}</button>
             </form></html>
             """;
