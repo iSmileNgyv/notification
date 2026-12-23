@@ -9,6 +9,7 @@ using Microsoft.EntityFrameworkCore;
 using Notifications.Core;
 using Notifications.Host;
 using Notifications.Host.Attachments;
+using Notifications.Host.Features.Admin;
 using Notifications.Host.Features.Inbound;
 using Notifications.Host.Features.Registry;
 using Notifications.Host.Features.Sending;
@@ -36,6 +37,7 @@ builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<IPrefixedIdGenerator, PrefixedIdGenerator>();
 builder.Services.AddSingleton<ServiceConfiguration>();
+builder.Services.AddSingleton<AccountCipher>();
 builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(connection));
 builder.Services.AddSingleton<DatabaseLocks>();
 builder.Services.AddSingleton<WorkerSignal>();
@@ -133,6 +135,7 @@ builder.Services.AddSingleton<TransportRegistry>();
 builder.Services.AddScoped<QueueWriter>();
 builder.Services.AddSingleton<NoticeDocuments>();
 builder.Services.AddScoped<AcceptanceService>();
+builder.Services.AddScoped<AccountAdminService>();
 builder.Services.AddScoped<LinkService>();
 builder.Services.AddScoped<ActionDispatchService>();
 builder.Services.AddScoped<InboundService>();
@@ -147,9 +150,13 @@ if (runsWorker)
 
 var app = builder.Build();
 var config = app.Services.GetRequiredService<ServiceConfiguration>();
+var cipher = app.Services.GetRequiredService<AccountCipher>();
 if (config.SigningKey.Length < 32 || config.Accounts.Select(account => account.Id).Distinct(StringComparer.Ordinal).Count() != config.Accounts.Length)
     throw new InvalidOperationException("Notifications signing key or account configuration is invalid.");
+if (!app.Environment.IsDevelopment() && !cipher.IsConfigured)
+    throw new InvalidOperationException("Set Notifications:EncryptionKey (at least 32 characters).");
 await DatabaseSchema.InitializeAsync(app.Services, CancellationToken.None);
+await AccountAdminService.SyncCacheAsync(app.Services, CancellationToken.None);
 app.MapGet("/health", async (NotificationsDb db, CancellationToken ct) =>
     await db.Database.CanConnectAsync(ct) ? Results.Ok() : Results.StatusCode(503)).AllowAnonymous();
 
@@ -165,6 +172,7 @@ if (runsApi)
     var api = app.MapGroup("/v1");
     api.MapSending();
     api.MapRegistry();
+    api.MapAdmin();
     api.MapUsers();
     api.MapInbound();
     api.MapActions();

@@ -20,6 +20,7 @@ public sealed class NotificationsDb(DbContextOptions<NotificationsDb> options) :
     internal DbSet<InboundReceipt> InboundReceipts => Set<InboundReceipt>();
     internal DbSet<CallbackReceipt> CallbackReceipts => Set<CallbackReceipt>();
     internal DbSet<StoredFile> Files => Set<StoredFile>();
+    internal DbSet<ChannelAccountRecord> ChannelAccounts => Set<ChannelAccountRecord>();
     internal DbSet<Conversation> Conversations => Set<Conversation>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
@@ -43,6 +44,9 @@ public sealed class NotificationsDb(DbContextOptions<NotificationsDb> options) :
         modelBuilder.Entity<Job>().HasIndex(row => new { row.State, row.DueAt });
         modelBuilder.Entity<InboundReceipt>().HasKey(row => new { row.AccountId, row.UpdateId });
         modelBuilder.Entity<CallbackReceipt>().HasKey(row => new { row.NotificationId, row.ActionId });
+        modelBuilder.Entity<ChannelAccountRecord>().HasKey(row => row.Id);
+        modelBuilder.Entity<ChannelAccountRecord>().HasIndex(row => new { row.Channel, row.Enabled });
+        modelBuilder.Entity<ChannelAccountRecord>().HasIndex(row => row.OwnerSystem);
         modelBuilder.Entity<Conversation>().HasKey(row => new { row.AccountId, row.Address });
         modelBuilder.MapWolverineEnvelopeStorage("wolverine");
     }
@@ -148,6 +152,19 @@ internal sealed class Job
 internal sealed record InboundReceipt(string AccountId, string UpdateId, DateTimeOffset CreatedAt);
 internal sealed record CallbackReceipt(string NotificationId, string ActionId, string CallbackId, DateTimeOffset CreatedAt);
 internal sealed record StoredFile(string Id, string System, string Name, string Mime, int Size, DateTimeOffset ExpiresAt);
+
+internal sealed class ChannelAccountRecord
+{
+    public string Id { get; init; } = "";
+    public string? OwnerSystem { get; set; }
+    public string Channel { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string ConfigEncrypted { get; set; } = "";
+    public bool Enabled { get; set; } = true;
+    public DateTimeOffset CreatedAt { get; init; }
+    public DateTimeOffset UpdatedAt { get; set; }
+}
+
 internal sealed class Conversation
 {
     public string AccountId { get; init; } = "";

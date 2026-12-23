@@ -1,0 +1,16 @@
+# Self-hosted ntfy configuration for ISO Notifications (D171)
+base-url: "https://ntfy.iso.com.az"
+listen-http: ":80"
+behind-proxy: true
+
+# Deny all anonymous publish/subscribe access by default.
+auth-file: "/var/lib/ntfy/user.db"
+auth-default-access: "deny-all"
+
+# Cache notifications for 24h so newly-subscribed or temporarily offline devices receive pushes.
+cache-file: "/var/cache/ntfy/cache.db"
+cache-duration: "24h"
+attachment-cache-dir: "/var/cache/ntfy/attachments"
+attachment-total-size-limit: "100M"
+attachment-file-size-limit: "10M"
+attachment-expiry-duration: "24h"

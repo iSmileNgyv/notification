@@ -8,7 +8,7 @@ namespace Notifications.Host.Persistence;
 
 internal static class DatabaseSchema
 {
-    internal const int CurrentVersion = 2;
+    internal const int CurrentVersion = 3;
 
     internal static readonly IReadOnlyList<(int Version, string[] Statements)> Migrations =
     [
@@ -18,6 +18,23 @@ internal static class DatabaseSchema
             """alter table notify."Bindings" add column if not exists "Metadata" jsonb""",
             """alter table notify."Notices" add column if not exists "DeliveryMode" text not null default 'fallback'""",
             """alter table notify."Deliveries" add column if not exists "DeliveryMode" text not null default 'fallback'"""
+        ]),
+        (3,
+        [
+            """
+            create table if not exists notify."ChannelAccounts" (
+                "Id" text primary key,
+                "OwnerSystem" text,
+                "Channel" text not null,
+                "Name" text not null,
+                "ConfigEncrypted" text not null,
+                "Enabled" boolean not null default true,
+                "CreatedAt" timestamptz not null,
+                "UpdatedAt" timestamptz not null
+            )
+            """,
+            """create index if not exists "IX_ChannelAccounts_Channel_Enabled" on notify."ChannelAccounts" ("Channel", "Enabled")""",
+            """create index if not exists "IX_ChannelAccounts_OwnerSystem" on notify."ChannelAccounts" ("OwnerSystem")"""
         ])
     ];
 

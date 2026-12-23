@@ -203,13 +203,14 @@ public sealed class PostgresTests
         await using var verifyConn = new NpgsqlConnection(database.Connection);
         await verifyConn.OpenAsync(ct);
         await using var versionCmd = new NpgsqlCommand("select max(version) from notify.schema_version", verifyConn);
-        Assert.Equal(2, Convert.ToInt32(await versionCmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture));
+        Assert.Equal(3, Convert.ToInt32(await versionCmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture));
 
         await using var colsCmd = new NpgsqlCommand("""
             select table_name, column_name, data_type from information_schema.columns
             where table_schema = 'notify' and (
                 (table_name = 'Bindings' and column_name in ('Issuer', 'Metadata')) or
-                (table_name in ('Notices', 'Deliveries') and column_name = 'DeliveryMode')
+                (table_name in ('Notices', 'Deliveries') and column_name = 'DeliveryMode') or
+                (table_name = 'ChannelAccounts' and column_name in ('ConfigEncrypted', 'Enabled'))
             )
             """, verifyConn);
         var columns = new Dictionary<(string Table, string Column), string>();
@@ -221,6 +222,45 @@ public sealed class PostgresTests
         Assert.Equal("jsonb", columns[("Bindings", "Metadata")]);
         Assert.Equal("text", columns[("Notices", "DeliveryMode")]);
         Assert.Equal("text", columns[("Deliveries", "DeliveryMode")]);
+        Assert.Equal("text", columns[("ChannelAccounts", "ConfigEncrypted")]);
+        Assert.Equal("boolean", columns[("ChannelAccounts", "Enabled")]);
+    }
+
+    [PostgresFact]
+    public async Task SchemaUpgradesIdempotentlyFromV2ToV3Async()
+    {
+        var ct = TestContext.Token;
+        await using var database = await TestDatabase.CreateAsync(ct);
+
+        await using (var conn = new NpgsqlConnection(database.Connection))
+        {
+            await conn.OpenAsync(ct);
+            await using var seedV2 = new NpgsqlCommand("""
+                create schema notify;
+                create table notify.schema_version (version integer primary key);
+                insert into notify.schema_version (version) values (1), (2);
+                """, conn);
+            await seedV2.ExecuteNonQueryAsync(ct);
+        }
+
+        var services = new ServiceCollection();
+        services.AddSingleton(_ => NpgsqlDataSource.Create(database.Connection));
+        services.AddSingleton<DatabaseLocks>();
+        services.AddDbContext<NotificationsDb>(options => options.UseNpgsql(database.Connection));
+        await using var provider = services.BuildServiceProvider();
+
+        await DatabaseSchema.InitializeAsync(provider, ct);
+        await DatabaseSchema.InitializeAsync(provider, ct);
+
+        await using var verifyConn = new NpgsqlConnection(database.Connection);
+        await verifyConn.OpenAsync(ct);
+        await using var versionCmd = new NpgsqlCommand("select max(version) from notify.schema_version", verifyConn);
+        Assert.Equal(3, Convert.ToInt32(await versionCmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture));
+        await using var tableCmd = new NpgsqlCommand("""
+            select count(*) from information_schema.tables
+            where table_schema = 'notify' and table_name = 'ChannelAccounts'
+            """, verifyConn);
+        Assert.Equal(1L, Convert.ToInt64(await tableCmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture));
     }
 
     [PostgresFact]
@@ -421,6 +461,99 @@ public sealed class PostgresTests
         Assert.Equal(HttpStatusCode.NotFound, tamperedPost.StatusCode);
     }
 
+    [PostgresFact]
+    public async Task AdminAccountsCrudEncryptsSecretsAndWhatsAppQrProxyEnforcesAdminAuthzAsync()
+    {
+        var ct = TestContext.Token;
+        await using var database = await TestDatabase.CreateAsync(ct);
+        using var env = new TestEnvironmentVariables(database.Connection, database.Path);
+        var clock = new TestClock(new(2026, 11, 27, 12, 0, 0, TimeSpan.Zero));
+        var bridgeRequests = new ConcurrentQueue<(HttpMethod Method, string Path, string? Auth)>();
+        await using var app = new TestHost(clock, [new CaptureTransport("whatsapp")], new ConcurrentQueue<(string, string)>(),
+            async (request, _) =>
+            {
+                bridgeRequests.Enqueue((request.Method, request.RequestUri!.AbsolutePath, request.Headers.Authorization?.ToString()));
+                return request.Method == HttpMethod.Delete
+                    ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"uid":"wa-admin","status":"disconnected"}""") }
+                    : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"uid":"wa-admin","status":"qr","qr":"data:image/png;base64,abc"}""") };
+            });
+        using var client = app.CreateClient();
+
+        // User token and non-admin service token must be rejected (403 Forbidden).
+        using (var userList = await SendAsync(client, HttpMethod.Get, "/v1/admin/accounts", null, null, ct))
+            Assert.Equal(HttpStatusCode.Forbidden, userList.StatusCode);
+        using (var sendOnly = new HttpRequestMessage(HttpMethod.Get, "/v1/admin/accounts"))
+        {
+            sendOnly.Headers.Add("X-Test-System", "aihub");
+            sendOnly.Headers.Add("X-Test-Scope", "notify:send notify:read");
+            using var sendOnlyReply = await client.SendAsync(sendOnly, ct);
+            Assert.Equal(HttpStatusCode.Forbidden, sendOnlyReply.StatusCode);
+        }
+        using (var userQr = await SendAsync(client, HttpMethod.Post, "/v1/admin/whatsapp/wa-admin/qr", new { reset = false }, null, ct))
+            Assert.Equal(HttpStatusCode.Forbidden, userQr.StatusCode);
+
+        const string secretToken = "super-secret-bridge-token-999";
+        using var created = await SendAsync(client, HttpMethod.Post, "/v1/admin/accounts", new
+        {
+            id = "wa-admin",
+            owner_system = "aihub",
+            channel = "whatsapp",
+            name = "Primary WhatsApp",
+            session = "wa-admin",
+            credentials = new Dictionary<string, string> { ["Url"] = "http://bridge.test", ["Token"] = secretToken }
+        }, "aihub", ct);
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var createdRaw = await created.Content.ReadAsStringAsync(ct);
+        Assert.DoesNotContain(secretToken, createdRaw, StringComparison.Ordinal);
+        using var createdJson = JsonDocument.Parse(createdRaw);
+        Assert.Equal("wa-admin", createdJson.RootElement.Str("id"));
+        Assert.True(createdJson.RootElement.Prop("has_credentials").GetBoolean());
+
+        // Verify database stores encrypted ciphertext, never plaintext secret.
+        await using (var conn = new NpgsqlConnection(database.Connection))
+        {
+            await conn.OpenAsync(ct);
+            await using var cmd = new NpgsqlCommand("select \"ConfigEncrypted\" from notify.\"ChannelAccounts\" where \"Id\" = 'wa-admin'", conn);
+            var stored = (string?)await cmd.ExecuteScalarAsync(ct);
+            Assert.NotNull(stored);
+            Assert.StartsWith("v1:", stored, StringComparison.Ordinal);
+            Assert.DoesNotContain(secretToken, stored, StringComparison.Ordinal);
+        }
+
+        // List & Get must never leak secrets.
+        using var listed = await SendAsync(client, HttpMethod.Get, "/v1/admin/accounts", null, "aihub", ct);
+        Assert.Equal(HttpStatusCode.OK, listed.StatusCode);
+        Assert.DoesNotContain(secretToken, await listed.Content.ReadAsStringAsync(ct), StringComparison.Ordinal);
+
+        // WhatsApp QR / status / disconnect proxy uses decrypted DB credentials.
+        using var qrReply = await SendAsync(client, HttpMethod.Post, "/v1/admin/whatsapp/wa-admin/qr", new { reset = true }, "aihub", ct);
+        Assert.Equal(HttpStatusCode.OK, qrReply.StatusCode);
+        var qrRaw = await qrReply.Content.ReadAsStringAsync(ct);
+        Assert.Contains("data:image/png;base64,abc", qrRaw, StringComparison.Ordinal);
+        Assert.DoesNotContain(secretToken, qrRaw, StringComparison.Ordinal);
+
+        using var statusReply = await SendAsync(client, HttpMethod.Get, "/v1/admin/whatsapp/wa-admin/status", null, "aihub", ct);
+        Assert.Equal(HttpStatusCode.OK, statusReply.StatusCode);
+        using var disconnectReply = await SendAsync(client, HttpMethod.Delete, "/v1/admin/whatsapp/wa-admin", null, "aihub", ct);
+        Assert.Equal(HttpStatusCode.OK, disconnectReply.StatusCode);
+
+        Assert.Contains(bridgeRequests, r => r.Method == HttpMethod.Post && r.Path == "/sessions/wa-admin/link" && r.Auth == $"Bearer {secretToken}");
+        Assert.Contains(bridgeRequests, r => r.Method == HttpMethod.Get && r.Path == "/sessions/wa-admin" && r.Auth == $"Bearer {secretToken}");
+        Assert.Contains(bridgeRequests, r => r.Method == HttpMethod.Delete && r.Path == "/sessions/wa-admin" && r.Auth == $"Bearer {secretToken}");
+
+        // Update without credentials preserves existing secret; Delete removes it.
+        using var updated = await SendAsync(client, HttpMethod.Put, "/v1/admin/accounts/wa-admin", new { name = "Updated WA" }, "aihub", ct);
+        Assert.Equal(HttpStatusCode.OK, updated.StatusCode);
+        var updatedJson = await ReadAsync(updated, ct);
+        Assert.Equal("Updated WA", updatedJson.Str("name"));
+        Assert.True(updatedJson.Prop("has_credentials").GetBoolean());
+
+        using var deleted = await SendAsync(client, HttpMethod.Delete, "/v1/admin/accounts/wa-admin", null, "aihub", ct);
+        Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);
+        using var missing = await SendAsync(client, HttpMethod.Get, "/v1/admin/accounts/wa-admin", null, "aihub", ct);
+        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+    }
+
     private static async Task<JsonElement> StatusAsync(HttpClient client, string id, CancellationToken ct)
     {
         using var result = await SendAsync(client, HttpMethod.Get, $"/v1/notifications/{id}", null, "aihub", ct);
@@ -456,7 +589,9 @@ public sealed class PostgresTests
         Assert.Fail("Notifications worker did not reach the expected state.");
     }
 
-    private sealed class TestHost(TestClock clock, IReadOnlyList<IChannelTransport> transports, ConcurrentQueue<(string, string)> callbacks)
+    private sealed class TestHost(TestClock clock, IReadOnlyList<IChannelTransport> transports,
+        ConcurrentQueue<(string, string)> callbacks,
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? customHttp = null)
         : WebApplicationFactory<Program>
     {
         public TestHost(TestClock clock, CaptureTransport fake, ConcurrentQueue<(string, string)> callbacks)
@@ -473,12 +608,12 @@ public sealed class PostgresTests
                 foreach (var transport in transports)
                     services.AddSingleton(transport);
                 services.RemoveAll<IHttpClientFactory>();
-                services.AddSingleton<IHttpClientFactory>(new FakeHttpFactory(async (request, ct) =>
+                services.AddSingleton<IHttpClientFactory>(new FakeHttpFactory(customHttp ?? (async (request, ct) =>
                 {
                     callbacks.Enqueue((await request.Content!.ReadAsStringAsync(ct),
                         Assert.Single(request.Headers.GetValues("X-Notify-Signature"))));
                     return new HttpResponseMessage(HttpStatusCode.NoContent);
-                }));
+                })));
                 services.AddAuthentication("fake").AddScheme<AuthenticationSchemeOptions, FakeAuth>("fake", _ => { });
             });
         }
@@ -491,10 +626,12 @@ public sealed class PostgresTests
         {
             var system = Request.Headers["X-Test-System"].ToString();
             var omitIssuer = Request.Headers["X-Test-No-Issuer"].ToString() == "1";
+            var scope = Request.Headers["X-Test-Scope"].ToString();
+            if (string.IsNullOrWhiteSpace(scope)) scope = "notify:send notify:read notify:admin";
             Claim[] claims = system.Length == 0
                 ? (omitIssuer ? [new("sub", "user-1")] : [new("sub", "user-1"), new("iss", TestIssuer)])
                 : [new("sub", "client-1"), new("azp", $"notify-client-{system}"),
-                    new("preferred_username", $"service-account-notify-client-{system}"), new("scope", "notify:send notify:read notify:admin")];
+                    new("preferred_username", $"service-account-notify-client-{system}"), new("scope", scope)];
             return Task.FromResult(AuthenticateResult.Success(new(new ClaimsPrincipal(new ClaimsIdentity(claims, Scheme.Name)), Scheme.Name)));
         }
     }
@@ -525,6 +662,7 @@ public sealed class PostgresTests
         {
             Set("ConnectionStrings__notifications", database);
             Set("Notifications__SigningKey", PolicyTests.TestKey);
+            Set("Notifications__EncryptionKey", PolicyTests.TestKey);
             Set("Notifications__KeyPath", Path.Combine(directory, "keys"));
             Set("Notifications__StoragePath", Path.Combine(directory, "files"));
             Set("Notifications__Roles", "Api,Worker");

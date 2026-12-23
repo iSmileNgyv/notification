@@ -122,7 +122,7 @@ const manager = new SessionManager({
     });
     const sock = makeWASocket({
       version, auth: guardAuthState(auth, session, current), logger: protocolLogger,
-      browser: ['LifeHub', 'Chrome', '1.0.0'],
+      browser: ['ISO Notifications', 'Chrome', '1.0.0'],
       markOnlineOnConnect: false, syncFullHistory: false,
       getMessage: async key => {
         const message = await session.messages.get(key);

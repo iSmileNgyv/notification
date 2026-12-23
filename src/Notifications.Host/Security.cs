@@ -93,17 +93,70 @@ internal static partial class Identity
         uri.Scheme is "https" or "http" && uri.UserInfo.Length == 0;
 }
 
-internal sealed class ServiceConfiguration(IConfiguration configuration, IHostEnvironment environment)
+internal sealed class ServiceConfiguration
 {
-    public ChannelAccount[] Accounts { get; } = configuration.GetSection("Notifications:Accounts").GetChildren()
-        .Select(item => new ChannelAccount(item["Id"] ?? "", item["Channel"] ?? "", item["OwnerSystem"], item["Username"],
-            item["Address"], bool.TryParse(item["Polling"], out var polling) && polling, item["Session"]))
-        .Where(item => item.Id.Length > 0 && item.Channel.Length > 0).ToArray();
-    public string PublicUrl { get; } = (configuration["Notifications:PublicUrl"] ?? "http://localhost:5090").TrimEnd('/');
-    public string SigningKey { get; } = configuration["Notifications:SigningKey"] ??
-        throw new InvalidOperationException("Set Notifications:SigningKey (at least 32 characters).");
-    public ChannelAccount? Account(string id) => Accounts.SingleOrDefault(account => account.Id == id);
-    public IConfigurationSection Credentials(ChannelAccount account) => configuration.GetSection($"Channels:{account.Id}");
+    private readonly IConfiguration configuration;
+    private readonly IHostEnvironment environment;
+    private readonly ChannelAccount[] staticAccounts;
+    private volatile AccountSnapshot snapshot;
+
+    public ServiceConfiguration(IConfiguration configuration, IHostEnvironment environment)
+    {
+        this.configuration = configuration;
+        this.environment = environment;
+        staticAccounts = configuration.GetSection("Notifications:Accounts").GetChildren()
+            .Select(item => new ChannelAccount(item["Id"] ?? "", item["Channel"] ?? "", item["OwnerSystem"], item["Username"],
+                item["Address"], bool.TryParse(item["Polling"], out var polling) && polling, item["Session"]))
+            .Where(item => item.Id.Length > 0 && item.Channel.Length > 0).ToArray();
+        snapshot = BuildSnapshot([]);
+        PublicUrl = (configuration["Notifications:PublicUrl"] ?? "http://localhost:5090").TrimEnd('/');
+        SigningKey = configuration["Notifications:SigningKey"] ??
+            throw new InvalidOperationException("Set Notifications:SigningKey (at least 32 characters).");
+    }
+
+    public ChannelAccount[] Accounts => snapshot.Accounts;
+    public string PublicUrl { get; }
+    public string SigningKey { get; }
+
+    public ChannelAccount? Account(string id) =>
+        snapshot.ById.TryGetValue(id, out var account) ? account : null;
+
+    public IConfiguration Credentials(ChannelAccount account) =>
+        snapshot.CredentialsById.TryGetValue(account.Id, out var dynamicCredentials)
+            ? dynamicCredentials
+            : configuration.GetSection($"Channels:{account.Id}");
+
+    public void ReloadAccounts(IEnumerable<(ChannelAccount Account, Dictionary<string, string> Credentials)> dbAccounts) =>
+        snapshot = BuildSnapshot(dbAccounts);
+
+    private AccountSnapshot BuildSnapshot(IEnumerable<(ChannelAccount Account, Dictionary<string, string> Credentials)> dbAccounts)
+    {
+        var accounts = new List<ChannelAccount>();
+        var byId = new Dictionary<string, ChannelAccount>(StringComparer.Ordinal);
+        var credentialsById = new Dictionary<string, IConfiguration>(StringComparer.Ordinal);
+
+        foreach (var (account, credentials) in dbAccounts)
+        {
+            if (byId.TryAdd(account.Id, account))
+            {
+                accounts.Add(account);
+                credentialsById[account.Id] = new ConfigurationBuilder()
+                    .AddInMemoryCollection(credentials.Select(pair => new KeyValuePair<string, string?>(pair.Key, pair.Value)))
+                    .Build();
+            }
+        }
+
+        foreach (var fallback in staticAccounts)
+        {
+            if (byId.TryAdd(fallback.Id, fallback))
+                accounts.Add(fallback);
+        }
+
+        return new([.. accounts], byId, credentialsById);
+    }
+
+    private sealed record AccountSnapshot(ChannelAccount[] Accounts, Dictionary<string, ChannelAccount> ById,
+        Dictionary<string, IConfiguration> CredentialsById);
 
     public Uri AllowedUrl(string value, string category, string? system = null)
     {

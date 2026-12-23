@@ -9,6 +9,7 @@ using Microsoft.Extensions.Hosting;
 using Notifications.Core;
 using Notifications.Host;
 using Notifications.Host.Attachments;
+using Notifications.Host.Features.Admin;
 using Notifications.Host.Features.Inbound;
 using Notifications.Host.Persistence;
 using Notifications.Host.Transports;
@@ -212,9 +213,9 @@ public sealed class PolicyTests
     }
 
     [Fact]
-    public void SchemaMigrationsIncludeIdempotentV2Upgrade()
+    public void SchemaMigrationsIncludeIdempotentV2AndV3Upgrades()
     {
-        Assert.Equal(2, DatabaseSchema.CurrentVersion);
+        Assert.Equal(3, DatabaseSchema.CurrentVersion);
         var v2 = Assert.Single(DatabaseSchema.Migrations, item => item.Version == 2);
         Assert.Contains(v2.Statements, sql => sql.Contains("\"Issuer\" text", StringComparison.OrdinalIgnoreCase) &&
             sql.Contains("if not exists", StringComparison.OrdinalIgnoreCase));
@@ -224,6 +225,41 @@ public sealed class PolicyTests
             sql.Contains("\"DeliveryMode\"", StringComparison.Ordinal));
         Assert.Contains(v2.Statements, sql => sql.Contains("\"Deliveries\"", StringComparison.Ordinal) &&
             sql.Contains("\"DeliveryMode\"", StringComparison.Ordinal));
+
+        var v3 = Assert.Single(DatabaseSchema.Migrations, item => item.Version == 3);
+        Assert.Contains(v3.Statements, sql => sql.Contains("\"ChannelAccounts\"", StringComparison.Ordinal) &&
+            sql.Contains("\"ConfigEncrypted\"", StringComparison.Ordinal) &&
+            sql.Contains("if not exists", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void AccountCipherEncryptsWithRandomNonceAndFailsClosedWithoutKey()
+    {
+        var missingConfig = new ConfigurationBuilder().Build();
+        var unconfigured = new AccountCipher(missingConfig);
+        Assert.False(unconfigured.IsConfigured);
+        var sample = new StoredAccountConfig("iso_bot", null, false, null, new() { ["Token"] = "bot-secret-value" });
+        Assert.Throws<InvalidOperationException>(() => unconfigured.Encrypt(sample));
+
+        var shortConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["Notifications:EncryptionKey"] = "too-short" })
+            .Build();
+        Assert.Throws<InvalidOperationException>(() => new AccountCipher(shortConfig));
+
+        var validConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["Notifications:EncryptionKey"] = TestKey })
+            .Build();
+        var cipher = new AccountCipher(validConfig);
+        Assert.True(cipher.IsConfigured);
+        var first = cipher.Encrypt(sample);
+        var second = cipher.Encrypt(sample);
+        Assert.StartsWith("v1:", first, StringComparison.Ordinal);
+        Assert.NotEqual(first, second);
+        Assert.DoesNotContain("bot-secret-value", first, StringComparison.Ordinal);
+        var decrypted = cipher.Decrypt(first);
+        Assert.Equal("iso_bot", decrypted.Username);
+        Assert.Equal("bot-secret-value", decrypted.Credentials["Token"]);
+        Assert.ThrowsAny<System.Security.Cryptography.CryptographicException>(() => cipher.Decrypt(first[..^2] + "AA"));
     }
 
     [Fact]

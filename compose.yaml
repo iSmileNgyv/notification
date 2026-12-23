@@ -1,0 +1,71 @@
+services:
+  notifications-db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: notifications
+      POSTGRES_USER: notifications
+      POSTGRES_PASSWORD: ${NOTIFICATIONS_DB_PASSWORD:?Set NOTIFICATIONS_DB_PASSWORD}
+    volumes:
+      - notifications-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U notifications -d notifications"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  ntfy:
+    image: binwiederhier/ntfy:v2.11.0
+    restart: unless-stopped
+    command: ["serve"]
+    volumes:
+      - ./ntfy/server.yml:/etc/ntfy/server.yml:ro
+      - ntfy-lib:/var/lib/ntfy
+      - ntfy-cache:/var/cache/ntfy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --tries=1 http://localhost:80/v1/health -O - | grep -Eo '\"healthy\"\\s*:\\s*true' || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  whatsapp-bridge:
+    build: ./bridge
+    restart: unless-stopped
+    environment:
+      PORT: "8090"
+      WHATSAPP_BRIDGE_TOKEN: ${WHATSAPP_BRIDGE_TOKEN:?Set WHATSAPP_BRIDGE_TOKEN}
+      WHATSAPP_INBOUND_URL: http://notifications:5090/v1/integrations/whatsapp/webhook/{account}
+      WHATSAPP_INBOUND_TOKEN: ${WHATSAPP_INBOUND_TOKEN:?Set WHATSAPP_INBOUND_TOKEN}
+      WHATSAPP_INBOUND_SESSIONS: ${WHATSAPP_INBOUND_SESSIONS:-}
+      WHATSAPP_ACCOUNT_IDS: ${WHATSAPP_ACCOUNT_IDS:-{}}
+      WHATSAPP_SESSION_PATH: /data/sessions
+    volumes:
+      - whatsapp-sessions:/data/sessions
+
+  notifications:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      notifications-db:
+        condition: service_healthy
+    environment:
+      ASPNETCORE_URLS: http://+:5090
+      ConnectionStrings__notifications: Host=notifications-db;Port=5432;Database=notifications;Username=notifications;Password=${NOTIFICATIONS_DB_PASSWORD}
+      Authentication__Authority: ${NOTIFICATIONS_AUTH_AUTHORITY:-https://auth.iso.com.az/realms/iso}
+      Notifications__PublicUrl: ${NOTIFICATIONS_PUBLIC_URL:-https://notification.iso.com.az}
+      Notifications__SigningKey: ${NOTIFICATIONS_SIGNING_KEY:?Set NOTIFICATIONS_SIGNING_KEY (>=32 chars)}
+      Notifications__EncryptionKey: ${NOTIFICATIONS_ENCRYPTION_KEY:?Set NOTIFICATIONS_ENCRYPTION_KEY (>=32 chars)}
+      Notifications__Roles: ${NOTIFICATIONS_ROLES:-Api,Worker}
+      Notifications__KeyPath: /data/keys
+      Notifications__StoragePath: /data/files
+    volumes:
+      - notifications-data:/data
+    ports:
+      - "127.0.0.1:5090:5090"
+
+volumes:
+  notifications-db:
+  notifications-data:
+  whatsapp-sessions:
+  ntfy-lib:
+  ntfy-cache:
