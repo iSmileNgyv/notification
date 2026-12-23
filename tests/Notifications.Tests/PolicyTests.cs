@@ -1,6 +1,8 @@
 using System.Net;
+using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
@@ -150,6 +152,78 @@ public sealed class PolicyTests
         var account = new ChannelAccount("wa", "whatsapp", "aihub", null, null, Session: "account-1");
         Assert.Equal("demo.pdf", Assert.Single(WhatsAppTransport.ParseUpdate(json.RootElement, account)!.Files).Name);
         Assert.Null(WhatsAppTransport.ParseUpdate(json.RootElement, account with { Session = "account-2" }));
+    }
+
+    [Fact]
+    public void ChannelOrderAndDeliveryModeRespectPrecedenceAndLegacyJson()
+    {
+        var definition = new EventDefinition("approval_needed", ["telegram", "whatsapp", "email"], "urgent", UserConfigurable: true);
+        var request = new NotificationRequest("approval_needed", new("user-1", null), null, new("Approve", "Body"),
+            null, null, null, null, null, null, null, null, null, false, null);
+
+        var legacy = Wire.Read<Preferences>("""{"quiet_hours":{"enabled":false},"events":{},"locale":"en"}""");
+        Assert.Equal(Wire.DeliveryModeFallback, DeliveryPolicy.ResolveMode(request, definition, legacy, "aihub"));
+        Assert.Equal(["telegram", "whatsapp", "email"], DeliveryPolicy.Channels(request, definition, legacy, "aihub"));
+
+        var ordered = new Preferences(
+            new(false, null, null, null),
+            new() { ["aihub"] = new() { ["approval_needed"] = new() { ["whatsapp"] = false } } },
+            "az",
+            ChannelOrder: ["ntfy", "email", "telegram"],
+            DeliveryMode: Wire.DeliveryModeFallback,
+            SystemDeliveryModes: new() { ["aihub"] = Wire.DeliveryModeAll },
+            EventDeliveryModes: new() { ["aihub"] = new() { ["approval_needed"] = Wire.DeliveryModeFallback } });
+
+        Assert.Equal(["email", "telegram"], DeliveryPolicy.Channels(request, definition, ordered, "aihub"));
+        Assert.Equal(Wire.DeliveryModeFallback, DeliveryPolicy.ResolveMode(request, definition, ordered, "aihub"));
+
+        var systemOverride = ordered with { EventDeliveryModes = null };
+        Assert.Equal(Wire.DeliveryModeAll, DeliveryPolicy.ResolveMode(request, definition, systemOverride, "aihub"));
+        Assert.Equal(Wire.DeliveryModeFallback, DeliveryPolicy.ResolveMode(request, definition, systemOverride, "other"));
+
+        var locked = definition with { UserConfigurable = false };
+        Assert.Equal(["telegram", "whatsapp", "email"], DeliveryPolicy.Channels(request, locked, ordered, "aihub"));
+        Assert.Equal(Wire.DeliveryModeFallback, DeliveryPolicy.ResolveMode(request, locked, systemOverride, "aihub"));
+    }
+
+    [Fact]
+    public void OwnerActorSerializesIssuerWhenPresentAndIdentityRequiresIss()
+    {
+        const string issuer = "https://auth.iso.com.az/realms/iso";
+        var withIssuer = Wire.Write(new OwnerActor("user-1", null, "az", issuer));
+        Assert.Contains("\"issuer\":\"https://auth.iso.com.az/realms/iso\"", withIssuer, StringComparison.Ordinal);
+
+        var withoutIssuer = Wire.Write(new OwnerActor("user-1", null, "az"));
+        Assert.DoesNotContain("issuer", withoutIssuer, StringComparison.Ordinal);
+
+        var validContext = new DefaultHttpContext
+        {
+            User = new ClaimsPrincipal(new ClaimsIdentity([new("sub", "user-1"), new("iss", issuer)], "jwt"))
+        };
+        Assert.Equal(issuer, Identity.Issuer(validContext));
+
+        var missingContext = new DefaultHttpContext
+        {
+            User = new ClaimsPrincipal(new ClaimsIdentity([new("sub", "user-1")], "jwt"))
+        };
+        var error = Assert.Throws<ApiProblem>(() => Identity.Issuer(missingContext));
+        Assert.Equal(403, error.Status);
+        Assert.Equal("missing_issuer", error.Code);
+    }
+
+    [Fact]
+    public void SchemaMigrationsIncludeIdempotentV2Upgrade()
+    {
+        Assert.Equal(2, DatabaseSchema.CurrentVersion);
+        var v2 = Assert.Single(DatabaseSchema.Migrations, item => item.Version == 2);
+        Assert.Contains(v2.Statements, sql => sql.Contains("\"Issuer\" text", StringComparison.OrdinalIgnoreCase) &&
+            sql.Contains("if not exists", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(v2.Statements, sql => sql.Contains("\"Metadata\" jsonb", StringComparison.OrdinalIgnoreCase) &&
+            sql.Contains("if not exists", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(v2.Statements, sql => sql.Contains("\"Notices\"", StringComparison.Ordinal) &&
+            sql.Contains("\"DeliveryMode\"", StringComparison.Ordinal));
+        Assert.Contains(v2.Statements, sql => sql.Contains("\"Deliveries\"", StringComparison.Ordinal) &&
+            sql.Contains("\"DeliveryMode\"", StringComparison.Ordinal));
     }
 }
 

@@ -59,6 +59,13 @@ internal static partial class Identity
     public static string User(HttpContext context) =>
         context.User.FindFirst("sub")?.Value ?? throw new ApiProblem(403, "forbidden");
 
+    public static string Issuer(HttpContext context)
+    {
+        var issuer = context.User.FindFirst("iss")?.Value;
+        return !string.IsNullOrWhiteSpace(issuer) && issuer.Length <= 512 && !issuer.Any(char.IsWhiteSpace)
+            ? issuer : throw new ApiProblem(403, "missing_issuer");
+    }
+
     public static bool IsUser(HttpContext context) => context.User.FindFirst("sub") is not null &&
         !(context.User.FindFirst("preferred_username")?.Value.StartsWith("service-account-", StringComparison.Ordinal) ?? false) &&
         !(context.User.FindFirst("azp")?.Value.StartsWith(ClientPrefix, StringComparison.Ordinal) ?? false);

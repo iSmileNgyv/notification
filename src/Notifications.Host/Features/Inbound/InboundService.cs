@@ -154,7 +154,7 @@ internal sealed class InboundService(NotificationsDb db, QueueWriter queue, Data
         }
         if (command is null && text.Length == 0 && fileIds.Count == 0) return;
         var payload = new OwnerCallback(1, ids.Create("cb"), command is null ? "text" : "command", system, now, account.Channel,
-            new(binding.UserId, null, locale), CorrelationId: command is null ? awaiting?.CorrelationId : null,
+            new(binding.UserId, null, locale, binding.Issuer), CorrelationId: command is null ? awaiting?.CorrelationId : null,
             Command: command, Text: command is null ? Wire.Redact(text[..Math.Min(4000, text.Length)]) : null);
         queue.Add("callback", null, new CallbackWork(payload, null, account.Id, update.Address, update.ProviderId, [.. fileIds]));
         if (command is null && awaiting is not null) db.Conversations.Remove(awaiting);
@@ -215,7 +215,7 @@ internal sealed class InboundService(NotificationsDb db, QueueWriter queue, Data
         }
         await telegram.AnswerAsync(account, query, Phrase(locale, "working"), ct);
         var payload = new OwnerCallback(1, ids.Create("cb"), "action", notice.System, clock.GetUtcNow(), account.Channel,
-            new(binding.UserId, notice.TenantId, locale), notice.Id, notice.CorrelationId, new(action.Id, action.Payload, token.Confirmed));
+            new(binding.UserId, notice.TenantId, locale, binding.Issuer), notice.Id, notice.CorrelationId, new(action.Id, action.Payload, token.Confirmed));
         db.CallbackReceipts.Add(new(notice.Id, action.Id, payload.CallbackId, payload.OccurredAt));
         queue.Add("callback", notice.Id, new CallbackWork(payload, request.CallbackUrl, account.Id, update.Address, provider, [], delivery.Id));
         await db.SaveChangesAsync(ct);

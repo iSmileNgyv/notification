@@ -6,7 +6,7 @@ using Notifications.Host.Persistence;
 namespace Notifications.Host.Features.Inbound;
 
 internal sealed record InboundWork(string AccountId, InboundUpdate Update);
-internal sealed record OwnerActor(string UserId, string? TenantId, string Locale);
+internal sealed record OwnerActor(string UserId, string? TenantId, string Locale, string? Issuer = null);
 internal sealed record OwnerAction(string Id, JsonElement? Payload, bool Confirmed);
 internal sealed record OwnerCommand(string Name, string Args);
 internal sealed record OwnerLink(string BindingId, string Status);

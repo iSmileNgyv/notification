@@ -30,6 +30,7 @@ public sealed class NotificationsDb(DbContextOptions<NotificationsDb> options) :
         modelBuilder.Entity<RegisteredCommand>().HasKey(row => row.Name);
         modelBuilder.Entity<TemplateVersion>().HasKey(row => new { row.System, row.Key, row.Locale, row.Version });
         modelBuilder.Entity<UserSettings>().HasKey(row => row.UserId);
+        modelBuilder.Entity<Binding>().Property(row => row.Metadata).HasColumnType("jsonb");
         modelBuilder.Entity<Binding>().HasIndex(row => new { row.AccountId, row.Address }).IsUnique()
             .HasFilter("\"Status\" = 'active'");
         modelBuilder.Entity<Binding>().HasIndex(row => row.UserId);
@@ -72,6 +73,8 @@ internal sealed class Binding
     public string AccountId { get; init; } = "";
     public string Channel { get; init; } = "";
     public string? Address { get; set; }
+    public string? Issuer { get; set; }
+    public string? Metadata { get; set; }
     public string Status { get; set; } = "pending";
     public string? CodeHash { get; set; }
     public string? LookupHash { get; set; }
@@ -93,6 +96,7 @@ internal sealed class Notice
     public string? Content { get; set; }
     public string Locale { get; init; } = "az";
     public string Priority { get; init; } = "normal";
+    public string DeliveryMode { get; set; } = Wire.DeliveryModeFallback;
     public DateTimeOffset CreatedAt { get; init; }
     public DateTimeOffset? ExpiresAt { get; init; }
     public bool Cancelled { get; set; }
@@ -117,6 +121,7 @@ internal sealed class Delivery
     public string AccountId { get; init; } = "";
     public string BindingId { get; init; } = "";
     public int Order { get; init; }
+    public string DeliveryMode { get; set; } = Wire.DeliveryModeFallback;
     public string Status { get; set; } = "queued";
     public int Attempts { get; set; }
     public int Generation { get; set; }

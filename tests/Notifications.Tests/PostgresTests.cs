@@ -14,8 +14,10 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Notifications.Core;
+using Notifications.Host.Persistence;
 using Notifications.Host.Transports;
 using Notifications.Host.Workers;
+using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using Xunit;
 
@@ -23,6 +25,9 @@ namespace Notifications.Tests;
 
 public sealed class PostgresTests
 {
+    private const string TestIssuer = "https://auth.iso.com.az/realms/iso";
+    private static readonly string[] DualDefaultChannels = ["whatsapp", "email"];
+    private static readonly string[] EmailFirstOrder = ["email", "whatsapp"];
     [PostgresFact]
     public async Task DurableAcceptanceRoutesOnlyOwnedAccountsAndForwardsInboundFilesAsync()
     {
@@ -145,6 +150,7 @@ public sealed class PostgresTests
         using var callback = JsonDocument.Parse(forwarded.Body);
         Assert.Equal("other", callback.RootElement.Str("system"));
         Assert.Equal("user-1", callback.RootElement.Prop("actor").Str("user_id"));
+        Assert.Equal(TestIssuer, callback.RootElement.Prop("actor").Str("issuer"));
         Assert.DoesNotContain("+15550000001", forwarded.Body, StringComparison.Ordinal);
         var attachment = callback.RootElement.Prop("attachments")[0];
         var linkUri = new Uri(attachment.Str("download_url")!);
@@ -153,6 +159,173 @@ public sealed class PostgresTests
         Assert.Equal("%PDF-1.7 inbound", await download.Content.ReadAsStringAsync(ct));
         using var unauthorized = await SendAsync(client, HttpMethod.Get, $"/v1/notifications/{notification}", null, "other", ct);
         Assert.Equal(HttpStatusCode.NotFound, unauthorized.StatusCode);
+    }
+
+    [PostgresFact]
+    public async Task SchemaUpgradesIdempotentlyFromV1ToV2Async()
+    {
+        var ct = TestContext.Token;
+        await using var database = await TestDatabase.CreateAsync(ct);
+
+        await using (var conn = new NpgsqlConnection(database.Connection))
+        {
+            await conn.OpenAsync(ct);
+            await using var seedV1 = new NpgsqlCommand("""
+                create schema notify;
+                create table notify.schema_version (version integer primary key);
+                create table notify."Bindings" ("Id" text primary key, "UserId" text not null, "AccountId" text not null,
+                    "Channel" text not null, "Address" text, "Status" text not null, "CodeHash" text, "LookupHash" text,
+                    "Failures" integer not null default 0, "CreatedAt" timestamptz not null, "ExpiresAt" timestamptz not null);
+                create table notify."Notices" ("Id" text primary key, "System" text not null, "UserId" text not null,
+                    "TenantId" text, "Event" text not null, "CorrelationId" text, "DedupeKey" text, "Request" text,
+                    "Content" text, "Locale" text not null, "Priority" text not null, "CreatedAt" timestamptz not null,
+                    "ExpiresAt" timestamptz, "Cancelled" boolean not null default false);
+                create table notify."Deliveries" ("Id" text primary key, "NotificationId" text not null, "System" text not null,
+                    "UserId" text not null, "Channel" text not null, "AccountId" text not null, "BindingId" text not null,
+                    "Order" integer not null, "Status" text not null, "Attempts" integer not null default 0,
+                    "Generation" integer not null default 0, "StartedAt" timestamptz, "NextAttemptAt" timestamptz,
+                    "LastErrorCode" text, "ProviderId" text, "StatusAt" timestamptz not null);
+                insert into notify.schema_version (version) values (1);
+                """, conn);
+            await seedV1.ExecuteNonQueryAsync(ct);
+        }
+
+        var services = new ServiceCollection();
+        services.AddSingleton(_ => NpgsqlDataSource.Create(database.Connection));
+        services.AddSingleton<DatabaseLocks>();
+        services.AddDbContext<NotificationsDb>(options => options.UseNpgsql(database.Connection));
+        await using var provider = services.BuildServiceProvider();
+
+        await DatabaseSchema.InitializeAsync(provider, ct);
+        await DatabaseSchema.InitializeAsync(provider, ct);
+
+        await using var verifyConn = new NpgsqlConnection(database.Connection);
+        await verifyConn.OpenAsync(ct);
+        await using var versionCmd = new NpgsqlCommand("select max(version) from notify.schema_version", verifyConn);
+        Assert.Equal(2, Convert.ToInt32(await versionCmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture));
+
+        await using var colsCmd = new NpgsqlCommand("""
+            select table_name, column_name, data_type from information_schema.columns
+            where table_schema = 'notify' and (
+                (table_name = 'Bindings' and column_name in ('Issuer', 'Metadata')) or
+                (table_name in ('Notices', 'Deliveries') and column_name = 'DeliveryMode')
+            )
+            """, verifyConn);
+        var columns = new Dictionary<(string Table, string Column), string>();
+        await using var reader = await colsCmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            columns[(reader.GetString(0), reader.GetString(1))] = reader.GetString(2);
+
+        Assert.Equal("text", columns[("Bindings", "Issuer")]);
+        Assert.Equal("jsonb", columns[("Bindings", "Metadata")]);
+        Assert.Equal("text", columns[("Notices", "DeliveryMode")]);
+        Assert.Equal("text", columns[("Deliveries", "DeliveryMode")]);
+    }
+
+    [PostgresFact]
+    public async Task ChannelOrderFallbackAndAllModesWorkWithoutRequestChannelsAsync()
+    {
+        var ct = TestContext.Token;
+        await using var database = await TestDatabase.CreateAsync(ct);
+        using var env = new TestEnvironmentVariables(database.Connection, database.Path, includeEmail: true);
+        var clock = new TestClock(new(2026, 11, 27, 12, 0, 0, TimeSpan.Zero));
+        var wa = new CaptureTransport("whatsapp");
+        var email = new CaptureTransport("email");
+        var callbacks = new ConcurrentQueue<(string Body, string Signature)>();
+        await using var app = new TestHost(clock, [wa, email], callbacks);
+        using var client = app.CreateClient();
+
+        using var reg = await SendAsync(client, HttpMethod.Put, "/v1/systems/aihub",
+            new { callback_url = "http://owner.test/aihub", callback_secret = PolicyTests.TestKey }, "aihub", ct);
+        Assert.Equal(HttpStatusCode.NoContent, reg.StatusCode);
+        using var cat = await SendAsync(client, HttpMethod.Put, "/v1/systems/aihub/events",
+            new[] { new { key = "approval.needed", priority = "urgent", default_channels = DualDefaultChannels } }, "aihub", ct);
+        Assert.Equal(HttpStatusCode.NoContent, cat.StatusCode);
+
+        // Missing iss claim must be rejected when creating a new binding.
+        using (var noIssRequest = new HttpRequestMessage(HttpMethod.Post, "/v1/me/channels"))
+        {
+            noIssRequest.Headers.Add("X-Test-No-Issuer", "1");
+            noIssRequest.Content = JsonContent.Create(new { channel = "whatsapp", address = "+15550000001", account_id = "wa-aihub" }, options: Wire.Json);
+            using var noIssResponse = await client.SendAsync(noIssRequest, ct);
+            Assert.Equal(HttpStatusCode.Forbidden, noIssResponse.StatusCode);
+        }
+
+        // Link WhatsApp
+        using var waLink = await SendAsync(client, HttpMethod.Post, "/v1/me/channels",
+            new { channel = "whatsapp", address = "+15550000001", account_id = "wa-aihub" }, null, ct);
+        Assert.Equal(HttpStatusCode.Created, waLink.StatusCode);
+        var waBindId = (await ReadAsync(waLink, ct)).Str("binding_id");
+        await UntilAsync(() => Task.FromResult(wa.Messages.Any(m => m.Account == "wa-aihub")));
+        var waOtp = System.Text.RegularExpressions.Regex.Match(wa.Messages.Single().Message.Text, @"\b[0-9]{6}\b").Value;
+        using var waVerified = await SendAsync(client, HttpMethod.Post, $"/v1/me/channels/{waBindId}", new { code = waOtp }, null, ct);
+        Assert.Equal(HttpStatusCode.OK, waVerified.StatusCode);
+
+        // Link Email
+        using var emailLink = await SendAsync(client, HttpMethod.Post, "/v1/me/channels",
+            new { channel = "email", address = "user@example.com", account_id = "email-main" }, null, ct);
+        Assert.Equal(HttpStatusCode.Created, emailLink.StatusCode);
+        var emailBindId = (await ReadAsync(emailLink, ct)).Str("binding_id");
+        await UntilAsync(() => Task.FromResult(email.Messages.Any(m => m.Account == "email-main")));
+        var emailCode = System.Text.RegularExpressions.Regex.Match(email.Messages.Single().Message.Text, @"code=([0-9a-f]{32})").Groups[1].Value;
+        using var emailVerified = await SendAsync(client, HttpMethod.Post, $"/v1/me/channels/{emailBindId}", new { code = emailCode }, null, ct);
+        Assert.Equal(HttpStatusCode.OK, emailVerified.StatusCode);
+
+        // 1) Fallback mode with user channel_order = [email, whatsapp] and request.Channels == null: email succeeds, whatsapp cancelled.
+        using var prefFallback = await SendAsync(client, HttpMethod.Put, "/v1/me/preferences", new
+        {
+            locale = "en", quiet_hours = new { enabled = false }, events = new { },
+            channel_order = EmailFirstOrder, delivery_mode = "fallback"
+        }, null, ct);
+        Assert.Equal(HttpStatusCode.OK, prefFallback.StatusCode);
+
+        using var sentPrimary = await SendAsync(client, HttpMethod.Post, "/v1/notifications", new
+        {
+            @event = "approval.needed", recipient = new { user_id = "user-1" }, content = new { title = "Approve", body = "Primary ok" }
+        }, "aihub", ct, "mode-fallback-ok");
+        var primaryId = (await ReadAsync(sentPrimary, ct)).Str("notification_id")!;
+        await UntilAsync(async () =>
+        {
+            var deliveries = (await StatusAsync(client, primaryId, ct)).Prop("deliveries");
+            return deliveries.GetArrayLength() == 2 &&
+                deliveries[0].Str("channel") == "email" && deliveries[0].Str("status") == "sent" &&
+                deliveries[1].Str("channel") == "whatsapp" && deliveries[1].Str("status") == "cancelled";
+        });
+
+        // 2) Fallback mode when primary fails permanently: secondary (whatsapp) delivers.
+        using var sentFallback = await SendAsync(client, HttpMethod.Post, "/v1/notifications", new
+        {
+            @event = "approval.needed", recipient = new { user_id = "user-1" }, content = new { title = "Approve", body = "Fail primary" }
+        }, "aihub", ct, "mode-fallback-fail");
+        var fallbackId = (await ReadAsync(sentFallback, ct)).Str("notification_id")!;
+        await UntilAsync(async () =>
+        {
+            var deliveries = (await StatusAsync(client, fallbackId, ct)).Prop("deliveries");
+            return deliveries.GetArrayLength() == 2 &&
+                deliveries[0].Str("channel") == "email" && deliveries[0].Str("status") == "failed" &&
+                deliveries[1].Str("channel") == "whatsapp" && deliveries[1].Str("status") == "sent";
+        });
+
+        // 3) All mode (via event override): fan-out sends both email and whatsapp.
+        using var prefAll = await SendAsync(client, HttpMethod.Put, "/v1/me/preferences", new
+        {
+            locale = "en", quiet_hours = new { enabled = false }, events = new { },
+            channel_order = EmailFirstOrder, delivery_mode = "fallback",
+            event_delivery_modes = new { aihub = new Dictionary<string, string> { ["approval.needed"] = "all" } }
+        }, null, ct);
+        Assert.Equal(HttpStatusCode.OK, prefAll.StatusCode);
+
+        using var sentAll = await SendAsync(client, HttpMethod.Post, "/v1/notifications", new
+        {
+            @event = "approval.needed", recipient = new { user_id = "user-1" }, content = new { title = "Approve", body = "Fanout both" }
+        }, "aihub", ct, "mode-all-fanout");
+        var allId = (await ReadAsync(sentAll, ct)).Str("notification_id")!;
+        await UntilAsync(async () =>
+        {
+            var deliveries = (await StatusAsync(client, allId, ct)).Prop("deliveries");
+            return deliveries.GetArrayLength() == 2 &&
+                deliveries[0].Str("status") == "sent" && deliveries[1].Str("status") == "sent";
+        });
     }
 
     private static async Task<JsonElement> StatusAsync(HttpClient client, string id, CancellationToken ct)
@@ -190,9 +363,12 @@ public sealed class PostgresTests
         Assert.Fail("Notifications worker did not reach the expected state.");
     }
 
-    private sealed class TestHost(TestClock clock, CaptureTransport fake, ConcurrentQueue<(string, string)> callbacks)
+    private sealed class TestHost(TestClock clock, IReadOnlyList<IChannelTransport> transports, ConcurrentQueue<(string, string)> callbacks)
         : WebApplicationFactory<Program>
     {
+        public TestHost(TestClock clock, CaptureTransport fake, ConcurrentQueue<(string, string)> callbacks)
+            : this(clock, [fake], callbacks) { }
+
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
             builder.UseEnvironment("Development");
@@ -201,7 +377,8 @@ public sealed class PostgresTests
                 services.RemoveAll<TimeProvider>();
                 services.AddSingleton<TimeProvider>(clock);
                 services.RemoveAll<IChannelTransport>();
-                services.AddSingleton<IChannelTransport>(fake);
+                foreach (var transport in transports)
+                    services.AddSingleton(transport);
                 services.RemoveAll<IHttpClientFactory>();
                 services.AddSingleton<IHttpClientFactory>(new FakeHttpFactory(async (request, ct) =>
                 {
@@ -220,16 +397,18 @@ public sealed class PostgresTests
         protected override Task<AuthenticateResult> HandleAuthenticateAsync()
         {
             var system = Request.Headers["X-Test-System"].ToString();
-            Claim[] claims = system.Length == 0 ? [new("sub", "user-1")] :
-                [new("sub", "client-1"), new("azp", $"notify-client-{system}"),
+            var omitIssuer = Request.Headers["X-Test-No-Issuer"].ToString() == "1";
+            Claim[] claims = system.Length == 0
+                ? (omitIssuer ? [new("sub", "user-1")] : [new("sub", "user-1"), new("iss", TestIssuer)])
+                : [new("sub", "client-1"), new("azp", $"notify-client-{system}"),
                     new("preferred_username", $"service-account-notify-client-{system}"), new("scope", "notify:send notify:read notify:admin")];
             return Task.FromResult(AuthenticateResult.Success(new(new ClaimsPrincipal(new ClaimsIdentity(claims, Scheme.Name)), Scheme.Name)));
         }
     }
 
-    private sealed class CaptureTransport : IChannelTransport
+    private sealed class CaptureTransport(string channel = "whatsapp") : IChannelTransport
     {
-        public string Channel => "whatsapp";
+        public string Channel { get; } = channel;
         public ChannelCapabilities Capabilities { get; } = new(true, true, false, true, false, 2048, 4096);
         public ConcurrentQueue<(string Account, TransportMessage Message)> Messages { get; } = new();
 
@@ -237,8 +416,11 @@ public sealed class PostgresTests
             CancellationToken cancellationToken)
         {
             Messages.Enqueue((account.Id, message));
-            return Task.FromResult(message.Text == "Retry this"
-                ? new SendResult(Code: "fake_timeout", Retryable: true) : new SendResult(ProviderId: deliveryId));
+            if (message.Text == "Retry this")
+                return Task.FromResult(new SendResult(Code: "fake_timeout", Retryable: true));
+            if (Channel == "email" && message.Text == "Fail primary")
+                return Task.FromResult(new SendResult(Code: "permanent_failure", Retryable: false));
+            return Task.FromResult(new SendResult(ProviderId: deliveryId));
         }
     }
 
@@ -246,7 +428,7 @@ public sealed class PostgresTests
     {
         private readonly Dictionary<string, string?> previous = [];
 
-        public TestEnvironmentVariables(string database, string directory)
+        public TestEnvironmentVariables(string database, string directory, bool includeEmail = false)
         {
             Set("ConnectionStrings__notifications", database);
             Set("Notifications__SigningKey", PolicyTests.TestKey);
@@ -263,6 +445,12 @@ public sealed class PostgresTests
                 Set(key + "OwnerSystem", owner);
                 Set(key + "Channel", "whatsapp");
                 Set($"Channels__wa-{owner}__InboundToken", "bridge-test");
+            }
+            if (includeEmail)
+            {
+                Set("Notifications__Accounts__2__Id", "email-main");
+                Set("Notifications__Accounts__2__Channel", "email");
+                Set("Notifications__Accounts__2__Address", "notify@iso.com.az");
             }
         }
 

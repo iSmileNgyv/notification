@@ -22,7 +22,10 @@ internal sealed class DeliveryJobs(NotificationsDb db, QueueWriter queue, Databa
         if (definition is null) return;
         var request = documents.Read(notice);
         var preferences = await PreferencesAsync(notice.UserId, ct);
-        var channels = DeliveryPolicy.Channels(request, Wire.Read<EventDefinition>(definition.Definition), preferences, notice.System);
+        var eventDefinition = Wire.Read<EventDefinition>(definition.Definition);
+        var channels = DeliveryPolicy.Channels(request, eventDefinition, preferences, notice.System);
+        var mode = DeliveryPolicy.ResolveMode(request, eventDefinition, preferences, notice.System);
+        notice.DeliveryMode = mode;
         var bindings = await db.Bindings.AsNoTracking().Where(item => item.UserId == notice.UserId && item.Status == "active")
             .OrderBy(item => item.Id).ToListAsync(ct);
         var due = DueAt(notice, preferences, clock.GetUtcNow());
@@ -31,12 +34,12 @@ internal sealed class DeliveryJobs(NotificationsDb db, QueueWriter queue, Databa
         {
             var eligible = bindings.Where(item => item.Channel == channel && config.Account(item.AccountId)?.Serves(notice.System) == true)
                 .OrderByDescending(item => config.Account(item.AccountId)!.OwnerSystem == notice.System);
-            var candidates = request.Channels is null ? eligible : eligible.Take(1);
+            var candidates = mode == Wire.DeliveryModeAll ? eligible : eligible.Take(1);
             foreach (var binding in candidates)
             {
                 var delivery = new Delivery { Id = ids.Create("dlv"), NotificationId = id, System = notice.System,
                     UserId = notice.UserId, Channel = channel, AccountId = binding.AccountId, BindingId = binding.Id,
-                    Order = order++, StatusAt = clock.GetUtcNow(), NextAttemptAt = due };
+                    Order = order++, DeliveryMode = mode, StatusAt = clock.GetUtcNow(), NextAttemptAt = due };
                 db.Deliveries.Add(delivery);
                 queue.Add("deliver", id, delivery.Id, due);
             }
@@ -62,7 +65,7 @@ internal sealed class DeliveryJobs(NotificationsDb db, QueueWriter queue, Databa
             return;
         }
         var request = documents.Read(notice);
-        if (request.Channels is not null && item.Order > 0 && item.Attempts == 0)
+        if (item.DeliveryMode == Wire.DeliveryModeFallback && item.Order > 0 && item.Attempts == 0)
         {
             var earlier = await db.Deliveries.Where(row => row.NotificationId == notice.Id && row.Order < item.Order)
                 .Select(row => row.Status).ToArrayAsync(ct);

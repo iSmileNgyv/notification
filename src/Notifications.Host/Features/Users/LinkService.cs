@@ -19,8 +19,10 @@ internal sealed partial class LinkService(NotificationsDb db, QueueWriter queue,
     [GeneratedRegex("^\\+[1-9][0-9]{6,14}$")]
     private static partial Regex Phone();
 
-    public async Task<IResult> StartAsync(string user, StartLink request, CancellationToken ct)
+    public async Task<IResult> StartAsync(string user, string issuer, StartLink request, CancellationToken ct)
     {
+        if (string.IsNullOrWhiteSpace(issuer) || issuer.Length > 512 || issuer.Any(char.IsWhiteSpace))
+            throw new ApiProblem(403, "missing_issuer");
         var account = configuration.Accounts.FirstOrDefault(item => item.Channel == request.Channel &&
             (request.AccountId is null || request.AccountId == item.Id)) ?? throw ApiProblem.Invalid("account_not_found");
         var address = Normalize(account.Channel, request.Address);
@@ -43,7 +45,7 @@ internal sealed partial class LinkService(NotificationsDb db, QueueWriter queue,
         };
         var binding = new Binding
         {
-            Id = id, AccountId = account.Id, Channel = account.Channel, Address = address, UserId = user,
+            Id = id, AccountId = account.Id, Channel = account.Channel, Address = address, Issuer = issuer, UserId = user,
             CodeHash = Hash(id, code), CreatedAt = now, ExpiresAt = now.AddMinutes(10)
         };
         db.Bindings.Add(binding);
@@ -145,7 +147,7 @@ internal sealed partial class LinkService(NotificationsDb db, QueueWriter queue,
         foreach (var system in systems)
         {
             var callback = new OwnerCallback(1, ids.Create("cb"), "link_changed", system, clock.GetUtcNow(), row.Channel,
-                new(row.UserId, null, locale), Link: new(row.Id, status));
+                new(row.UserId, null, locale, row.Issuer), Link: new(row.Id, status));
             queue.Add("callback", null, new CallbackWork(callback, null, null, null, null, []));
         }
         await queue.CommitAsync(ct);
@@ -168,7 +170,7 @@ internal sealed partial class LinkService(NotificationsDb db, QueueWriter queue,
 
     public static object View(Binding row) => new
     {
-        row.Id, row.Channel, row.AccountId, row.Status, row.CreatedAt,
+        row.Id, row.Channel, row.AccountId, row.Status, row.CreatedAt, row.Issuer,
         display = row.Address is { } address ? $"••••{address[^Math.Min(4, address.Length)..]}" : null
     };
 

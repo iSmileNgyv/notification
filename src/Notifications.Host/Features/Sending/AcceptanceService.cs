@@ -33,7 +33,8 @@ internal sealed class AcceptanceService(NotificationsDb db, QueueWriter queue, D
             var channels = DeliveryPolicy.Channels(requests[0], preview.Event, preview.Preferences, system);
             var bindings = await db.Bindings.AsNoTracking().Where(b => b.UserId == preview.Notice.UserId && b.Status == "active").ToListAsync(ct);
             var routed = channels.Where(channel => bindings.Any(b => b.Channel == channel && config.Account(b.AccountId)?.Serves(system) == true));
-            return Results.Ok(new { content = Wire.Read<Content>(preview.Notice.Content!), channels = routed, dry_run = true });
+            return Results.Ok(new { content = Wire.Read<Content>(preview.Notice.Content!), channels = routed,
+                delivery_mode = preview.Notice.DeliveryMode, dry_run = true });
         }
 
         var now = clock.GetUtcNow();
@@ -136,10 +137,11 @@ internal sealed class AcceptanceService(NotificationsDb db, QueueWriter queue, D
         };
         if (contentJson != safeContent || safeActions != actions)
             NotifyLog.Redacted(logger, system);
+        var mode = DeliveryPolicy.ResolveMode(request, definition, preferences, system);
         var notice = new Notice
         {
             Id = ids.Create("ntf"), System = system, UserId = userId, TenantId = request.Recipient.TenantId, Event = request.Event,
-            CorrelationId = request.CorrelationId, DedupeKey = request.DedupeKey, Locale = locale,
+            CorrelationId = request.CorrelationId, DedupeKey = request.DedupeKey, Locale = locale, DeliveryMode = mode,
             CreatedAt = clock.GetUtcNow(), ExpiresAt = request.ExpiresAt?.ToUniversalTime(),
             Priority = request.Priority ?? definition.Priority, Content = safeContent, Request = documents.Store(safeRequest)
         };

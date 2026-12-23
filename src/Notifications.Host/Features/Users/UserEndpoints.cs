@@ -24,7 +24,7 @@ internal static class UserEndpoints
             return Results.Ok(rows.Select(LinkService.View));
         });
         me.MapPost("/channels", (StartLink input, HttpContext context, LinkService links, CancellationToken ct) =>
-            links.StartAsync(Identity.User(context), input, ct)).RequireRateLimiting("user-link");
+            links.StartAsync(Identity.User(context), Identity.Issuer(context), input, ct)).RequireRateLimiting("user-link");
         me.MapPost("/channels/{id}", async (string id, VerifyLink input, HttpContext context, LinkService links, CancellationToken ct) =>
             Results.Ok(LinkService.View(await links.ConfirmAsync(Identity.User(context), id, input.Code, null, null, ct))));
         me.MapDelete("/channels/{id}", async (string id, HttpContext context, LinkService links, CancellationToken ct) =>
@@ -111,7 +111,18 @@ internal static class UserEndpoints
             input.QuietHours is null || !DeliveryPolicy.Valid(input.QuietHours) || input.Events is null ||
             input.Events.Count > 100 || input.Events.Any(system => !Identity.SystemCode().IsMatch(system.Key) ||
                 system.Value is null || system.Value.Count > 100 || system.Value.Any(evt => !Wire.Key().IsMatch(evt.Key) ||
-                    evt.Value is null || evt.Value.Keys.Any(channel => !registry.Contains(channel)))))
+                    evt.Value is null || evt.Value.Keys.Any(channel => !registry.Contains(channel)))) ||
+            input.ChannelOrder is { Length: > 16 } ||
+            input.ChannelOrder is not null && (input.ChannelOrder.Any(channel => channel is null || !registry.Contains(channel)) ||
+                input.ChannelOrder.Distinct(StringComparer.Ordinal).Count() != input.ChannelOrder.Length) ||
+            input.DeliveryMode is not null && !Wire.DeliveryMode(input.DeliveryMode) ||
+            input.SystemDeliveryModes is { Count: > 100 } ||
+            input.SystemDeliveryModes is not null && input.SystemDeliveryModes.Any(pair =>
+                !Identity.SystemCode().IsMatch(pair.Key) || !Wire.DeliveryMode(pair.Value)) ||
+            input.EventDeliveryModes is { Count: > 100 } ||
+            input.EventDeliveryModes is not null && input.EventDeliveryModes.Any(system =>
+                !Identity.SystemCode().IsMatch(system.Key) || system.Value is null || system.Value.Count > 100 ||
+                system.Value.Any(evt => !Wire.Key().IsMatch(evt.Key) || !Wire.DeliveryMode(evt.Value))))
             throw ApiProblem.Invalid("invalid_preferences");
         var user = Identity.User(context);
         await using var lease = await locks.AcquireAsync($"settings:{user}", ct);

@@ -8,6 +8,19 @@ namespace Notifications.Host.Persistence;
 
 internal static class DatabaseSchema
 {
+    internal const int CurrentVersion = 2;
+
+    internal static readonly IReadOnlyList<(int Version, string[] Statements)> Migrations =
+    [
+        (2,
+        [
+            """alter table notify."Bindings" add column if not exists "Issuer" text""",
+            """alter table notify."Bindings" add column if not exists "Metadata" jsonb""",
+            """alter table notify."Notices" add column if not exists "DeliveryMode" text not null default 'fallback'""",
+            """alter table notify."Deliveries" add column if not exists "DeliveryMode" text not null default 'fallback'"""
+        ])
+    ];
+
     public static async Task InitializeAsync(IServiceProvider services, CancellationToken ct)
     {
         await using var scope = services.CreateAsyncScope();
@@ -16,7 +29,8 @@ internal static class DatabaseSchema
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         await db.Database.ExecuteSqlRawAsync("create schema if not exists notify", ct);
         await db.Database.ExecuteSqlRawAsync("create table if not exists notify.schema_version (version integer primary key)", ct);
-        if (!await db.Database.SqlQueryRaw<int>("select version as \"Value\" from notify.schema_version where version = 1").AnyAsync(ct))
+        var applied = (await db.Database.SqlQueryRaw<int>("select version as \"Value\" from notify.schema_version").ToListAsync(ct)).ToHashSet();
+        if (!applied.Contains(1))
         {
             // Wolverine owns its own schema. EF only creates domain tables here.
             var model = db.GetService<IDesignTimeModel>().Model;
@@ -30,14 +44,29 @@ internal static class DatabaseSchema
 #pragma warning restore EF1002
             }
             await db.Database.ExecuteSqlRawAsync("""
-                create table notify.command_rate (
+                create table if not exists notify.command_rate (
                     user_id text not null,
                     minute bigint not null,
                     count integer not null,
                     primary key (user_id, minute)
                 )
                 """, ct);
-            await db.Database.ExecuteSqlRawAsync("insert into notify.schema_version values (1)", ct);
+            await db.Database.ExecuteSqlRawAsync("insert into notify.schema_version (version) values (1) on conflict do nothing", ct);
+            applied.Add(1);
+        }
+
+        foreach (var (version, statements) in Migrations.OrderBy(item => item.Version))
+        {
+            if (applied.Contains(version)) continue;
+            foreach (var statement in statements)
+            {
+#pragma warning disable EF1002 // Static DDL statements defined in DatabaseSchema.Migrations.
+                await db.Database.ExecuteSqlRawAsync(statement, ct);
+#pragma warning restore EF1002
+            }
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"insert into notify.schema_version (version) values ({version}) on conflict do nothing", ct);
+            applied.Add(version);
         }
         await transaction.CommitAsync(ct);
     }

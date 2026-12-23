@@ -17,8 +17,12 @@ public static partial class Wire
     public static string Write<T>(T value) => JsonSerializer.Serialize(value, Json);
     public static T Read<T>(string value) => JsonSerializer.Deserialize<T>(value, Json)
         ?? throw new JsonException("Missing JSON value.");
+    public const string DeliveryModeFallback = "fallback";
+    public const string DeliveryModeAll = "all";
+
     public static bool Locale(string? value) => value is "az" or "en" or "ru";
     public static bool Priority(string? value) => value is "normal" or "urgent" or "low";
+    public static bool DeliveryMode(string? value) => value is DeliveryModeFallback or DeliveryModeAll;
 
     [GeneratedRegex("^[a-z][a-z0-9_.]{1,63}$")]
     public static partial Regex Key();
@@ -72,9 +76,11 @@ public sealed record EventDefinition(string Key, string[] DefaultChannels, strin
 public sealed record CommandDefinition(string Name, Dictionary<string, string> Description, string? ArgsHint);
 public sealed record QuietHours(bool Enabled, string? From, string? To, string? Timezone);
 public sealed record Preferences(QuietHours QuietHours, Dictionary<string, Dictionary<string, Dictionary<string, bool>>> Events,
-    string? Locale = null)
+    string? Locale = null, string[]? ChannelOrder = null, string? DeliveryMode = null,
+    Dictionary<string, string>? SystemDeliveryModes = null,
+    Dictionary<string, Dictionary<string, string>>? EventDeliveryModes = null)
 {
-    public static Preferences Default { get; } = new(new(false, null, null, null), [], "az");
+    public static Preferences Default { get; } = new(new(false, null, null, null), [], "az", null, Wire.DeliveryModeFallback, null, null);
 }
 
 public sealed record ChannelCapabilities(bool PlainText, bool Markdown, bool Html, bool Attachments, bool InlineButtons,

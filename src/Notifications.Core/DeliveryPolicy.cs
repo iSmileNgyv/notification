@@ -54,15 +54,50 @@ public static class DeliveryPolicy
         catch (InvalidTimeZoneException) { return null; }
     }
 
+    public static string ResolveMode(NotificationRequest request, EventDefinition definition, Preferences preferences, string system)
+    {
+        if (definition.UserConfigurable)
+        {
+            if (preferences.EventDeliveryModes is not null &&
+                preferences.EventDeliveryModes.TryGetValue(system, out var events) &&
+                events.TryGetValue(request.Event, out var eventMode) &&
+                Wire.DeliveryMode(eventMode))
+                return eventMode;
+            if (preferences.SystemDeliveryModes is not null &&
+                preferences.SystemDeliveryModes.TryGetValue(system, out var systemMode) &&
+                Wire.DeliveryMode(systemMode))
+                return systemMode;
+            if (Wire.DeliveryMode(preferences.DeliveryMode))
+                return preferences.DeliveryMode!;
+        }
+        return Wire.DeliveryModeFallback;
+    }
+
     public static string[] Channels(NotificationRequest request, EventDefinition definition, Preferences preferences, string system)
     {
-        return (request.Channels ?? definition.DefaultChannels).Distinct(StringComparer.Ordinal)
+        var eligible = (request.Channels ?? definition.DefaultChannels).Distinct(StringComparer.Ordinal)
             .Where(channel => definition.DefaultChannels.Contains(channel, StringComparer.Ordinal) &&
                 (!definition.UserConfigurable ||
                  !preferences.Events.TryGetValue(system, out var events) ||
                  !events.TryGetValue(request.Event, out var channels) ||
                  !channels.TryGetValue(channel, out var enabled) || enabled))
             .ToArray();
+
+        if (request.Channels is not null || !definition.UserConfigurable || preferences.ChannelOrder is not { Length: > 0 } order)
+            return eligible;
+
+        var ordered = new List<string>(eligible.Length);
+        foreach (var preferred in order)
+        {
+            if (eligible.Contains(preferred, StringComparer.Ordinal) && !ordered.Contains(preferred, StringComparer.Ordinal))
+                ordered.Add(preferred);
+        }
+        foreach (var remaining in eligible)
+        {
+            if (!ordered.Contains(remaining, StringComparer.Ordinal))
+                ordered.Add(remaining);
+        }
+        return [.. ordered];
     }
 
     public static TransportMessage Render(Content content, ChannelCapabilities capabilities,
