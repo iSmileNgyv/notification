@@ -11,7 +11,7 @@ namespace Notifications.Host.Workers;
 
 internal sealed class DeliveryJobs(NotificationsDb db, QueueWriter queue, DatabaseLocks locks, AttachmentService attachments,
     ServiceConfiguration config, IPrefixedIdGenerator ids, TimeProvider clock, TransportRegistry transports,
-    TelegramTransport telegram, NoticeDocuments documents)
+    TelegramTransport telegram, NoticeDocuments documents, WorkerSignal signal)
 {
     public async Task RouteAsync(string id, CancellationToken ct)
     {
@@ -37,11 +37,13 @@ internal sealed class DeliveryJobs(NotificationsDb db, QueueWriter queue, Databa
             var candidates = mode == Wire.DeliveryModeAll ? eligible : eligible.Take(1);
             foreach (var binding in candidates)
             {
+                var queuedNow = mode != Wire.DeliveryModeFallback || order == 0;
                 var delivery = new Delivery { Id = ids.Create("dlv"), NotificationId = id, System = notice.System,
                     UserId = notice.UserId, Channel = channel, AccountId = binding.AccountId, BindingId = binding.Id,
-                    Order = order++, DeliveryMode = mode, StatusAt = clock.GetUtcNow(), NextAttemptAt = due };
+                    Order = order++, DeliveryMode = mode, StatusAt = clock.GetUtcNow(), NextAttemptAt = queuedNow ? due : null };
                 db.Deliveries.Add(delivery);
-                queue.Add("deliver", id, delivery.Id, due);
+                if (queuedNow)
+                    queue.Add("deliver", id, delivery.Id, due);
             }
         }
     }
@@ -62,6 +64,7 @@ internal sealed class DeliveryJobs(NotificationsDb db, QueueWriter queue, Databa
         if (item.StartedAt is { } started && now >= started.AddDays(1))
         {
             SetStatus(item, notice, "dead", item.LastErrorCode ?? "retry_deadline");
+            await AdvanceFallbackAsync(item, notice, ct);
             return;
         }
         var request = documents.Read(notice);
@@ -89,6 +92,7 @@ internal sealed class DeliveryJobs(NotificationsDb db, QueueWriter queue, Databa
         if (account is null || !account.Serves(item.System) || binding?.Address is null || binding.Status != "active")
         {
             SetStatus(item, notice, "blocked", "channel_not_linked");
+            await AdvanceFallbackAsync(item, notice, ct);
             return;
         }
         await using var lane = await locks.AcquireAsync($"channel:{item.Channel}:{item.UserId}", ct);
@@ -132,8 +136,8 @@ internal sealed class DeliveryJobs(NotificationsDb db, QueueWriter queue, Databa
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(40));
             var files = await ResolveFilesAsync(item.System, request.Attachments ?? [], renderer, timeout.Token);
-            var buttons = BuildButtons(notice, item.AccountId, request.Actions ?? []);
-            var message = DeliveryPolicy.Render(Wire.Read<Content>(notice.Content), renderer, buttons, files);
+            var buttons = BuildButtons(notice, item, binding, request.Actions ?? []);
+            var message = DeliveryPolicy.Render(Wire.Read<Content>(notice.Content), renderer, buttons, files, notice.Priority);
             var providerKey = item.Generation == 0 ? item.Id : FormattableString.Invariant($"{item.Id}:{item.Generation}");
             result = transport is TelegramTransport telegramTransport
                 ? await telegramTransport.SendTrackedAsync(account, binding.Address, message, item.ProviderId, async progress =>
@@ -149,15 +153,26 @@ internal sealed class DeliveryJobs(NotificationsDb db, QueueWriter queue, Databa
             result = new(Code: "transport_unavailable", Retryable: true);
         }
         if (result.ProviderId is not null) item.ProviderId = result.ProviderId;
-        if (result.Successful) { SetStatus(item, notice, "sent", null); return; }
+        if (result.Successful)
+        {
+            SetStatus(item, notice, "sent", null);
+            await AdvanceFallbackAsync(item, notice, ct);
+            return;
+        }
         if (result.Blocked)
         {
             if (binding.Status == "active" && !await db.Bindings.AsNoTracking().AnyAsync(row => row.Id == binding.Id && row.Status != "active", ct))
                 binding.Status = "blocked_by_user";
             SetStatus(item, notice, "blocked", result.Code);
+            await AdvanceFallbackAsync(item, notice, ct);
             return;
         }
-        if (!result.Retryable) { SetStatus(item, notice, "failed", result.Code); return; }
+        if (!result.Retryable)
+        {
+            SetStatus(item, notice, "failed", result.Code);
+            await AdvanceFallbackAsync(item, notice, ct);
+            return;
+        }
 
         now = clock.GetUtcNow();
         var delay = result.RetryAfter is { } after && after < TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : result.RetryAfter;
@@ -166,6 +181,7 @@ internal sealed class DeliveryJobs(NotificationsDb db, QueueWriter queue, Databa
         if (retry is null)
         {
             SetStatus(item, notice, notice.ExpiresAt <= now ? "expired" : "dead", result.Code);
+            await AdvanceFallbackAsync(item, notice, ct);
             return;
         }
         item.LastErrorCode = result.Code;
@@ -254,6 +270,32 @@ internal sealed class DeliveryJobs(NotificationsDb db, QueueWriter queue, Databa
         }
     }
 
+    private async Task AdvanceFallbackAsync(Delivery item, Notice notice, CancellationToken ct)
+    {
+        if (item.DeliveryMode != Wire.DeliveryModeFallback) return;
+        var remaining = await db.Deliveries
+            .Where(row => row.NotificationId == notice.Id && row.Order > item.Order && row.Status == "queued")
+            .OrderBy(row => row.Order)
+            .ToListAsync(ct);
+        if (remaining.Count == 0) return;
+
+        if (item.Status is "sent" or "delivered" or "read")
+        {
+            foreach (var next in remaining)
+                SetStatus(next, notice, "cancelled", "fallback_not_needed");
+            return;
+        }
+
+        if (item.Status is "failed" or "blocked" or "dead")
+        {
+            var next = remaining[0];
+            var now = clock.GetUtcNow();
+            next.NextAttemptAt = now;
+            queue.Add("deliver", notice.Id, next.Id, now);
+            signal.Wake();
+        }
+    }
+
     private async Task<List<Media>> ResolveFilesAsync(string system, AttachmentRef[] refs, ChannelCapabilities capabilities, CancellationToken ct)
     {
         if (refs.Length > 0 && !capabilities.Attachments) throw ApiProblem.Invalid("attachment_unsupported");
@@ -278,9 +320,17 @@ internal sealed class DeliveryJobs(NotificationsDb db, QueueWriter queue, Databa
         return files;
     }
 
-    private Button[] BuildButtons(Notice notice, string account, ActionDefinition[] actions) =>
-        actions.Select((action, index) => new Button(action.Label.GetValueOrDefault(notice.Locale) ?? action.Label["az"],
-            action.Url is null ? ActionTokens.Create(config.SigningKey, notice, account, index, false) : null, action.Url)).ToArray();
+    private Button[] BuildButtons(Notice notice, Delivery delivery, Binding binding, ActionDefinition[] actions) =>
+        actions.Select((action, index) =>
+        {
+            var label = action.Label.GetValueOrDefault(notice.Locale) ?? action.Label["az"];
+            if (action.Url is not null)
+                return new Button(label, null, action.Url);
+            if (delivery.Channel == "telegram")
+                return new Button(label, ActionTokens.Create(config.SigningKey, notice, delivery.AccountId, index, false), null);
+            var webUrl = $"{config.PublicUrl}/v1/actions/{ActionTokens.CreateWeb(config.SigningKey, notice, delivery, binding, action.Id, index, true)}";
+            return delivery.Channel == "ntfy" ? new Button(label, webUrl, null) : new Button(label, null, webUrl);
+        }).ToArray();
 
     private async Task<Preferences> PreferencesAsync(string user, CancellationToken ct) =>
         (await db.Settings.FindAsync([user], ct)) is { } row ? Wire.Read<Preferences>(row.Value) : Preferences.Default;

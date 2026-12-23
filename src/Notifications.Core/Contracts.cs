@@ -94,7 +94,8 @@ public sealed record ChannelAccount(string Id, string Channel, string? OwnerSyst
 public sealed record Media(string Name, string Mime, byte[] Bytes);
 public sealed record Button(string Label, string? Data = null, string? Url = null);
 public sealed record TransportMessage(string Title, string Text, string? Html, string? Markdown,
-    IReadOnlyList<Button> Buttons, IReadOnlyList<Media> Attachments);
+    IReadOnlyList<Button> Buttons, IReadOnlyList<Media> Attachments,
+    string Priority = "normal", string? ClickUrl = null);
 public sealed record SendResult(string? ProviderId = null, string? Code = null, bool Retryable = false, bool Blocked = false,
     TimeSpan? RetryAfter = null)
 {

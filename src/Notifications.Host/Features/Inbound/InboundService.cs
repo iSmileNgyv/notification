@@ -13,7 +13,7 @@ namespace Notifications.Host.Features.Inbound;
 internal sealed class InboundService(NotificationsDb db, QueueWriter queue, DatabaseLocks locks,
     ServiceConfiguration configuration, TimeProvider clock, IPrefixedIdGenerator ids, LinkService links,
     TransportRegistry transports, TelegramTransport telegram, EmailTransport email, AttachmentService attachments,
-    DeliveryJobs deliveries, NoticeDocuments documents)
+    DeliveryJobs deliveries, ActionDispatchService actions)
 {
     public async Task EnqueueAsync(ChannelAccount account, InboundUpdate update, CancellationToken ct)
     {
@@ -73,7 +73,7 @@ internal sealed class InboundService(NotificationsDb db, QueueWriter queue, Data
         }
         if (update.CallbackData is not null)
         {
-            await ActionAsync(account, binding, update, locale, ct);
+            await actions.DispatchInboundAsync(account, binding, update, locale, ct);
             return;
         }
         if (name is not null && RegistryEndpoints.Reserved.Contains(name))
@@ -173,52 +173,6 @@ internal sealed class InboundService(NotificationsDb db, QueueWriter queue, Data
         if (file.Base64 is not { } data || data.Length > (limit + 2) / 3 * 4) throw ApiProblem.Invalid("attachment_size");
         try { return await attachments.ValidateAsync(file.Name, file.Mime, Convert.FromBase64String(data), limit, ct); }
         catch (FormatException) { throw ApiProblem.Invalid("attachment_encoding"); }
-    }
-
-    private async Task ActionAsync(ChannelAccount account, Binding binding, InboundUpdate update, string locale, CancellationToken ct)
-    {
-        if (account.Channel != "telegram" || update.QueryId is not { } query ||
-            update.ProviderId is not { } provider || ActionTokens.Parse(update.CallbackData!) is not { } token) return;
-
-        await using var lease = await locks.AcquireAsync($"notice:{token.Id}", ct);
-        var notice = await db.Notices.FindAsync([token.Id], ct);
-        if (notice is null || notice.UserId != binding.UserId || !account.Serves(notice.System) ||
-            !Signatures.EqualsFixed(ActionTokens.Create(configuration.SigningKey, notice, account.Id, token.Index, token.Confirmed),
-                update.CallbackData))
-        {
-            await telegram.AnswerAsync(account, query, Phrase(locale, "invalid_action"), ct);
-            return;
-        }
-        if (notice.ExpiresAt <= clock.GetUtcNow() || notice.Request is null || notice.Cancelled)
-        {
-            await telegram.AnswerAsync(account, query, Phrase(locale, "stale"), ct);
-            await telegram.EditAsync(account, update.Address, provider, Phrase(locale, "stale"), true, ct);
-            return;
-        }
-        var delivery = await db.Deliveries.SingleOrDefaultAsync(row => row.NotificationId == notice.Id && row.BindingId == binding.Id, ct);
-        if (delivery?.ProviderId?.Split(',')[0] != provider) return;
-        var request = documents.Read(notice);
-        if (request.Actions is not { } actions || token.Index >= actions.Length) return;
-        var action = actions[token.Index];
-        if (action.Url is not null) return;
-        if (await db.CallbackReceipts.FindAsync([notice.Id, action.Id], ct) is not null)
-        {
-            await telegram.AnswerAsync(account, query, Phrase(locale, "working"), ct);
-            return;
-        }
-        if (action.RequiresConfirmation && !token.Confirmed)
-        {
-            await telegram.AnswerAsync(account, query, Phrase(locale, "confirm"), ct);
-            await telegram.SetConfirmationAsync(account, update.Address, provider,
-                new(Phrase(locale, "confirm"), ActionTokens.Create(configuration.SigningKey, notice, account.Id, token.Index, true)), ct);
-            return;
-        }
-        await telegram.AnswerAsync(account, query, Phrase(locale, "working"), ct);
-        var payload = new OwnerCallback(1, ids.Create("cb"), "action", notice.System, clock.GetUtcNow(), account.Channel,
-            new(binding.UserId, notice.TenantId, locale, binding.Issuer), notice.Id, notice.CorrelationId, new(action.Id, action.Payload, token.Confirmed));
-        db.CallbackReceipts.Add(new(notice.Id, action.Id, payload.CallbackId, payload.OccurredAt));
-        queue.Add("callback", notice.Id, new CallbackWork(payload, request.CallbackUrl, account.Id, update.Address, provider, [], delivery.Id));
-        await db.SaveChangesAsync(ct);
     }
 
     private async Task BuiltinAsync(ChannelAccount account, Binding binding, string name, string locale, CancellationToken ct)

@@ -39,4 +39,23 @@ internal static class ActionTokens
             return null;
         return ($"ntf_{parts[0]}", index, parts[2] == "1");
     }
+
+    public static string CreateWeb(string key, Notice notice, Delivery delivery, Binding binding, string actionId,
+        int index, bool confirmed)
+    {
+        var prefix = FormattableString.Invariant($"{notice.Id[4..]}.{delivery.Id[4..]}.{index}.{(confirmed ? 1 : 0)}");
+        var signature = Signatures.Digest(key, FormattableString.Invariant(
+            $"web-action:{prefix}:{actionId}:{notice.UserId}:{binding.Issuer ?? ""}:{delivery.AccountId}:{notice.ExpiresAt?.ToUnixTimeSeconds()}"));
+        return $"{prefix}.{signature}";
+    }
+
+    public static (string NoticeId, string DeliveryId, int Index, bool Confirmed)? ParseWeb(string value)
+    {
+        var parts = value.Split('.');
+        if (parts.Length != 5 || parts[0].Length != 26 || parts[1].Length != 26 || parts[4].Length != 64 ||
+            !int.TryParse(parts[2], NumberStyles.None, CultureInfo.InvariantCulture, out var index) ||
+            index is < 0 or > 5 || parts[3] is not ("0" or "1"))
+            return null;
+        return ($"ntf_{parts[0]}", $"dlv_{parts[1]}", index, parts[3] == "1");
+    }
 }

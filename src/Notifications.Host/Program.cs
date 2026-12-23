@@ -124,14 +124,17 @@ builder.Services.AddSingleton<IObjectStorage, DiskObjectStorage>();
 builder.Services.AddSingleton<AttachmentService>();
 builder.Services.AddSingleton<TelegramTransport>();
 builder.Services.AddSingleton<EmailTransport>();
+builder.Services.AddSingleton<NtfyTransport>();
 builder.Services.AddSingleton<IChannelTransport>(sp => sp.GetRequiredService<TelegramTransport>());
 builder.Services.AddSingleton<IChannelTransport>(sp => sp.GetRequiredService<EmailTransport>());
+builder.Services.AddSingleton<IChannelTransport>(sp => sp.GetRequiredService<NtfyTransport>());
 builder.Services.AddSingleton<IChannelTransport, WhatsAppTransport>();
 builder.Services.AddSingleton<TransportRegistry>();
 builder.Services.AddScoped<QueueWriter>();
 builder.Services.AddSingleton<NoticeDocuments>();
 builder.Services.AddScoped<AcceptanceService>();
 builder.Services.AddScoped<LinkService>();
+builder.Services.AddScoped<ActionDispatchService>();
 builder.Services.AddScoped<InboundService>();
 builder.Services.AddScoped<JobExecutor>();
 builder.Services.AddScoped<DeliveryJobs>();
@@ -164,6 +167,7 @@ if (runsApi)
     api.MapRegistry();
     api.MapUsers();
     api.MapInbound();
+    api.MapActions();
     api.MapAttachments();
 }
 await app.RunAsync();

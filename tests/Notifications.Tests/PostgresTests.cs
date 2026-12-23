@@ -28,6 +28,7 @@ public sealed class PostgresTests
     private const string TestIssuer = "https://auth.iso.com.az/realms/iso";
     private static readonly string[] DualDefaultChannels = ["whatsapp", "email"];
     private static readonly string[] EmailFirstOrder = ["email", "whatsapp"];
+    private static readonly string[] NtfyDefaultChannels = ["ntfy"];
     [PostgresFact]
     public async Task DurableAcceptanceRoutesOnlyOwnedAccountsAndForwardsInboundFilesAsync()
     {
@@ -328,6 +329,98 @@ public sealed class PostgresTests
         });
     }
 
+    [PostgresFact]
+    public async Task NtfyLinkAndPublicActionsEnforceGetSafePostOnceAndExpiryAsync()
+    {
+        var ct = TestContext.Token;
+        await using var database = await TestDatabase.CreateAsync(ct);
+        using var env = new TestEnvironmentVariables(database.Connection, database.Path, includeNtfy: true);
+        var clock = new TestClock(new(2026, 11, 27, 12, 0, 0, TimeSpan.Zero));
+        var ntfy = new CaptureTransport("ntfy", inlineButtons: true);
+        var callbacks = new ConcurrentQueue<(string Body, string Signature)>();
+        await using var app = new TestHost(clock, [ntfy], callbacks);
+        using var client = app.CreateClient();
+
+        using var reg = await SendAsync(client, HttpMethod.Put, "/v1/systems/aihub",
+            new { callback_url = "http://owner.test/aihub", callback_secret = PolicyTests.TestKey }, "aihub", ct);
+        Assert.Equal(HttpStatusCode.NoContent, reg.StatusCode);
+        using var cat = await SendAsync(client, HttpMethod.Put, "/v1/systems/aihub/events",
+            new[] { new { key = "approval.needed", priority = "urgent", default_channels = NtfyDefaultChannels } }, "aihub", ct);
+        Assert.Equal(HttpStatusCode.NoContent, cat.StatusCode);
+
+        using var linked = await SendAsync(client, HttpMethod.Post, "/v1/me/channels", new { channel = "ntfy" }, null, ct);
+        Assert.Equal(HttpStatusCode.Created, linked.StatusCode);
+        var linkBody = await ReadAsync(linked, ct);
+        var topic = linkBody.Str("topic");
+        Assert.NotNull(topic);
+        Assert.Matches("^iso_[0-9a-f]{32}$", topic);
+        Assert.Equal($"ntfy://ntfy.iso.com.az/{topic}", linkBody.Str("deep_link"));
+        Assert.Equal("active", linkBody.Str("status"));
+
+        await using (var conn = new NpgsqlConnection(database.Connection))
+        {
+            await conn.OpenAsync(ct);
+            await using var cmd = new NpgsqlCommand("select \"Metadata\"::text from notify.\"Bindings\" where \"Id\" = $1", conn);
+            cmd.Parameters.AddWithValue(linkBody.Str("binding_id")!);
+            var metadata = (string?)await cmd.ExecuteScalarAsync(ct);
+            Assert.NotNull(metadata);
+            Assert.Contains(topic, metadata, StringComparison.Ordinal);
+        }
+
+        using var sent = await SendAsync(client, HttpMethod.Post, "/v1/notifications", new
+        {
+            @event = "approval.needed",
+            recipient = new { user_id = "user-1" },
+            content = new { title = "Approve PR", body = "Please approve", url = "https://aihub.iso.com.az/approvals" },
+            expires_at = clock.GetUtcNow().AddHours(1),
+            actions = new[]
+            {
+                new { id = "approval_approve", label = new { az = "Təsdiqlə", en = "Approve" }, requires_confirmation = true, payload = new { id = "apr_1" } },
+                new { id = "approval_reject", label = new { az = "Rədd et", en = "Reject" }, requires_confirmation = true, payload = new { id = "apr_1" } }
+            }
+        }, "aihub", ct, "ntfy-action-1");
+        Assert.Equal(HttpStatusCode.Accepted, sent.StatusCode);
+
+        await UntilAsync(() => Task.FromResult(ntfy.Messages.Any(m => m.Message.Title == "Approve PR")));
+        var delivered = Assert.Single(ntfy.Messages, m => m.Message.Title == "Approve PR").Message;
+        Assert.Equal(2, delivered.Buttons.Count);
+        var approvePath = new Uri(delivered.Buttons[0].Data!).AbsolutePath;
+        var rejectPath = new Uri(delivered.Buttons[1].Data!).AbsolutePath;
+
+        // GET must NEVER execute the action or enqueue a callback.
+        using var preview = await client.GetAsync(approvePath, ct);
+        Assert.Equal(HttpStatusCode.OK, preview.StatusCode);
+        var html = await preview.Content.ReadAsStringAsync(ct);
+        Assert.Contains($"action=\"{approvePath}\"", html, StringComparison.Ordinal);
+        Assert.DoesNotContain(callbacks, item => item.Body.Contains("\"kind\":\"action\"", StringComparison.Ordinal));
+
+        // POST executes once and delivers a signed callback with iss + sub.
+        using var firstPost = await client.PostAsync(approvePath, null, ct);
+        Assert.Equal(HttpStatusCode.Accepted, firstPost.StatusCode);
+        await UntilAsync(() => Task.FromResult(callbacks.Any(item => item.Body.Contains("\"kind\":\"action\"", StringComparison.Ordinal))));
+        var actionCallback = Assert.Single(callbacks, item => item.Body.Contains("\"kind\":\"action\"", StringComparison.Ordinal));
+        Assert.True(Signatures.Verify([PolicyTests.TestKey], clock.GetUtcNow(), actionCallback.Body, actionCallback.Signature));
+        using var cbJson = JsonDocument.Parse(actionCallback.Body);
+        Assert.Equal("ntfy", cbJson.RootElement.Str("channel"));
+        Assert.Equal("user-1", cbJson.RootElement.Prop("actor").Str("user_id"));
+        Assert.Equal(TestIssuer, cbJson.RootElement.Prop("actor").Str("issuer"));
+        Assert.Equal("approval_approve", cbJson.RootElement.Prop("action").Str("id"));
+        Assert.True(cbJson.RootElement.Prop("action").Prop("confirmed").GetBoolean());
+
+        // Replaying the same action token must be rejected with 409 Conflict.
+        using var replayPost = await client.PostAsync(approvePath, null, ct);
+        Assert.Equal(HttpStatusCode.Conflict, replayPost.StatusCode);
+
+        // Expired token must be rejected with 410 Gone.
+        clock.Set(clock.GetUtcNow().AddHours(2));
+        using var expiredPost = await client.PostAsync(rejectPath, null, ct);
+        Assert.Equal(HttpStatusCode.Gone, expiredPost.StatusCode);
+
+        // Tampered token must be rejected with 404 Not Found.
+        using var tamperedPost = await client.PostAsync(approvePath + "x", null, ct);
+        Assert.Equal(HttpStatusCode.NotFound, tamperedPost.StatusCode);
+    }
+
     private static async Task<JsonElement> StatusAsync(HttpClient client, string id, CancellationToken ct)
     {
         using var result = await SendAsync(client, HttpMethod.Get, $"/v1/notifications/{id}", null, "aihub", ct);
@@ -406,10 +499,10 @@ public sealed class PostgresTests
         }
     }
 
-    private sealed class CaptureTransport(string channel = "whatsapp") : IChannelTransport
+    private sealed class CaptureTransport(string channel = "whatsapp", bool inlineButtons = false) : IChannelTransport
     {
         public string Channel { get; } = channel;
-        public ChannelCapabilities Capabilities { get; } = new(true, true, false, true, false, 2048, 4096);
+        public ChannelCapabilities Capabilities { get; } = new(true, true, false, true, inlineButtons, 2048, 4096);
         public ConcurrentQueue<(string Account, TransportMessage Message)> Messages { get; } = new();
 
         public Task<SendResult> SendAsync(ChannelAccount account, string address, string deliveryId, TransportMessage message,
@@ -428,7 +521,7 @@ public sealed class PostgresTests
     {
         private readonly Dictionary<string, string?> previous = [];
 
-        public TestEnvironmentVariables(string database, string directory, bool includeEmail = false)
+        public TestEnvironmentVariables(string database, string directory, bool includeEmail = false, bool includeNtfy = false)
         {
             Set("ConnectionStrings__notifications", database);
             Set("Notifications__SigningKey", PolicyTests.TestKey);
@@ -437,10 +530,11 @@ public sealed class PostgresTests
             Set("Notifications__Roles", "Api,Worker");
             Set("Notifications__CallbackOrigins__aihub__0", "http://owner.test");
             Set("Notifications__CallbackOrigins__other__0", "http://owner.test");
+            var nextAccount = 0;
             for (var index = 0; index < 2; index++)
             {
                 var owner = index == 0 ? "aihub" : "other";
-                var key = FormattableString.Invariant($"Notifications__Accounts__{index}__");
+                var key = FormattableString.Invariant($"Notifications__Accounts__{nextAccount++}__");
                 Set(key + "Id", $"wa-{owner}");
                 Set(key + "OwnerSystem", owner);
                 Set(key + "Channel", "whatsapp");
@@ -448,9 +542,19 @@ public sealed class PostgresTests
             }
             if (includeEmail)
             {
-                Set("Notifications__Accounts__2__Id", "email-main");
-                Set("Notifications__Accounts__2__Channel", "email");
-                Set("Notifications__Accounts__2__Address", "notify@iso.com.az");
+                var key = FormattableString.Invariant($"Notifications__Accounts__{nextAccount++}__");
+                Set(key + "Id", "email-main");
+                Set(key + "Channel", "email");
+                Set(key + "Address", "notify@iso.com.az");
+            }
+            if (includeNtfy)
+            {
+                var key = FormattableString.Invariant($"Notifications__Accounts__{nextAccount++}__");
+                Set(key + "Id", "ntfy-main");
+                Set(key + "Channel", "ntfy");
+                Set(key + "Address", "https://ntfy.iso.com.az");
+                Set("Channels__ntfy-main__Url", "https://ntfy.iso.com.az");
+                Set("Channels__ntfy-main__Token", "ntfy-test-token");
             }
         }
 

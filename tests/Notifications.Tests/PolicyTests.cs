@@ -225,6 +225,70 @@ public sealed class PolicyTests
         Assert.Contains(v2.Statements, sql => sql.Contains("\"Deliveries\"", StringComparison.Ordinal) &&
             sql.Contains("\"DeliveryMode\"", StringComparison.Ordinal));
     }
+
+    [Fact]
+    public async Task NtfyTransportPublishesAuthPriorityClickAndMaxThreeActionsAsync()
+    {
+        using var noAuthHandler = new TestHttp((_, _) => throw new InvalidOperationException("Must not send without token."));
+        using var noAuthClient = new HttpClient(noAuthHandler);
+        var unconfigured = await NtfyTransport.SendNtfyAsync(noAuthClient, "https://ntfy.iso.com.az", null,
+            "iso_0123456789abcdef0123456789abcdef", new("Title", "Body", null, null, [], []), TestContext.Token);
+        Assert.Equal("ntfy_unconfigured", unconfigured.Code);
+
+        using var handler = new TestHttp(async (request, ct) =>
+        {
+            Assert.Equal("https://ntfy.iso.com.az/", request.RequestUri!.AbsoluteUri);
+            Assert.Equal("Bearer ntfy-secret", request.Headers.Authorization?.ToString());
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+            var root = body.RootElement;
+            Assert.Equal("iso_0123456789abcdef0123456789abcdef", root.Str("topic"));
+            Assert.Equal("Approval", root.Str("title"));
+            Assert.Equal("Approve deploy?", root.Str("message"));
+            Assert.Equal(5, root.Prop("priority").GetInt32());
+            Assert.Equal("https://aihub.iso.com.az/approvals", root.Str("click"));
+            var actions = root.Prop("actions");
+            Assert.Equal(3, actions.GetArrayLength());
+            Assert.Equal("http", actions[0].Str("action"));
+            Assert.Equal("POST", actions[0].Str("method"));
+            Assert.Equal("https://notification.iso.com.az/v1/actions/tok1", actions[0].Str("url"));
+            Assert.True(actions[0].Prop("clear").GetBoolean());
+            Assert.Equal("view", actions[2].Str("action"));
+            Assert.Equal("https://aihub.iso.com.az/details", actions[2].Str("url"));
+            return new(HttpStatusCode.OK) { Content = new StringContent("""{"id":"ntfy-msg-1"}""") };
+        });
+        using var client = new HttpClient(handler);
+        var message = new TransportMessage("Approval", "Approve deploy?", null, null,
+            [
+                new("Approve", "https://notification.iso.com.az/v1/actions/tok1"),
+                new("Reject", "https://notification.iso.com.az/v1/actions/tok2"),
+                new("Open", null, "https://aihub.iso.com.az/details"),
+                new("Extra", "https://notification.iso.com.az/v1/actions/tok4")
+            ], [], Priority: "urgent", ClickUrl: "https://aihub.iso.com.az/approvals");
+
+        var sent = await NtfyTransport.SendNtfyAsync(client, "https://ntfy.iso.com.az", "ntfy-secret",
+            "iso_0123456789abcdef0123456789abcdef", message, TestContext.Token);
+        Assert.True(sent.Successful);
+        Assert.Equal("ntfy-msg-1", sent.ProviderId);
+        Assert.Equal(3, NtfyTransport.MapPriority("normal"));
+        Assert.Equal(2, NtfyTransport.MapPriority("low"));
+    }
+
+    [Fact]
+    public void WebActionTokenBindsNoticeDeliveryActionUserAndIssuer()
+    {
+        var ids = new PrefixedIdGenerator(new TestClock(Now));
+        var notice = new Notice { Id = ids.Create("ntf"), UserId = "user-1", ExpiresAt = Now.AddHours(1) };
+        var delivery = new Delivery { Id = ids.Create("dlv"), NotificationId = notice.Id, AccountId = "ntfy-main" };
+        var binding = new Binding { Id = ids.Create("bind"), UserId = "user-1", Issuer = "https://auth.iso.com.az/realms/iso" };
+
+        var token = ActionTokens.CreateWeb(TestKey, notice, delivery, binding, "approval_approve", 0, true);
+        Assert.Equal((notice.Id, delivery.Id, 0, true), ActionTokens.ParseWeb(token));
+        Assert.NotEqual(token, ActionTokens.CreateWeb(TestKey, notice, delivery, binding, "approval_reject", 0, true));
+        Assert.NotEqual(token, ActionTokens.CreateWeb(TestKey, notice, delivery,
+            new Binding { Id = binding.Id, UserId = "user-1", Issuer = "https://other.invalid" }, "approval_approve", 0, true));
+        Assert.NotEqual(token, ActionTokens.CreateWeb(TestKey,
+            new Notice { Id = notice.Id, UserId = "user-2", ExpiresAt = notice.ExpiresAt }, delivery, binding, "approval_approve", 0, true));
+    }
 }
 
 internal static class TestContext

@@ -19,12 +19,18 @@ internal sealed partial class LinkService(NotificationsDb db, QueueWriter queue,
     [GeneratedRegex("^\\+[1-9][0-9]{6,14}$")]
     private static partial Regex Phone();
 
+    [GeneratedRegex("^iso_[0-9a-f]{32}$")]
+    private static partial Regex NtfyTopic();
+
     public async Task<IResult> StartAsync(string user, string issuer, StartLink request, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(issuer) || issuer.Length > 512 || issuer.Any(char.IsWhiteSpace))
             throw new ApiProblem(403, "missing_issuer");
         var account = configuration.Accounts.FirstOrDefault(item => item.Channel == request.Channel &&
             (request.AccountId is null || request.AccountId == item.Id)) ?? throw ApiProblem.Invalid("account_not_found");
+        if (account.Channel == "ntfy")
+            return await StartNtfyAsync(user, issuer, account, ct);
+
         var address = Normalize(account.Channel, request.Address);
         if (account.Channel != "telegram" && address is null) throw ApiProblem.Invalid("invalid_address");
         if (account.Channel == "telegram" && string.IsNullOrWhiteSpace(account.Username))
@@ -133,8 +139,34 @@ internal sealed partial class LinkService(NotificationsDb db, QueueWriter queue,
         row.Address = null;
         row.CodeHash = null;
         row.LookupHash = null;
+        row.Metadata = null;
         if (active) await EmitAsync(row, "disabled", ct);
         else await db.SaveChangesAsync(ct);
+    }
+
+    private async Task<IResult> StartNtfyAsync(string user, string issuer, ChannelAccount account, CancellationToken ct)
+    {
+        var credentials = configuration.Credentials(account);
+        var serverUrl = credentials["PublicUrl"] ?? credentials["Url"] ?? account.Address;
+        if (!Identity.WebLink(serverUrl) || !Uri.TryCreate(serverUrl, UriKind.Absolute, out var uri))
+            throw ApiProblem.Invalid("ntfy_unconfigured");
+
+        await using var lease = await locks.AcquireAsync("bindings", ct);
+        var now = clock.GetUtcNow();
+        var id = ids.Create("bind");
+        var topic = $"iso_{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16))}";
+        var host = uri.IsDefaultPort ? uri.IdnHost : FormattableString.Invariant($"{uri.IdnHost}:{uri.Port}");
+        var basePath = uri.AbsolutePath.TrimEnd('/');
+        var deepLink = $"ntfy://{host}{basePath}/{topic}";
+        var binding = new Binding
+        {
+            Id = id, AccountId = account.Id, Channel = account.Channel, Address = topic, Issuer = issuer, UserId = user,
+            Status = "active", Metadata = Wire.Write(new { topic, subscribe_url = deepLink }),
+            CreatedAt = now, ExpiresAt = now
+        };
+        db.Bindings.Add(binding);
+        await EmitAsync(binding, "active", ct);
+        return Results.Json(new { binding_id = id, topic, deep_link = deepLink, status = "active" }, statusCode: 201);
     }
 
     private async Task EmitAsync(Binding row, string status, CancellationToken ct)
@@ -164,6 +196,7 @@ internal sealed partial class LinkService(NotificationsDb db, QueueWriter queue,
             "whatsapp" => Phone().IsMatch(address) ? address : null,
             "email" => MailAddress.TryCreate(address, out var mail) ? mail.Address.ToLowerInvariant() : null,
             "telegram" => long.TryParse(address, NumberStyles.None, CultureInfo.InvariantCulture, out var id) && id > 0 ? address : null,
+            "ntfy" => NtfyTopic().IsMatch(address) ? address : null,
             _ => null
         };
     }

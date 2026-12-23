@@ -101,7 +101,7 @@ public static class DeliveryPolicy
     }
 
     public static TransportMessage Render(Content content, ChannelCapabilities capabilities,
-        IReadOnlyList<Button> buttons, IReadOnlyList<Media> files)
+        IReadOnlyList<Button> buttons, IReadOnlyList<Media> files, string priority = "normal")
     {
         var text = content.Body.Length > 0 ? content.Body :
             content.Html is { } html ? Wire.PlainHtml(html) : content.Markdown ?? "";
@@ -117,7 +117,8 @@ public static class DeliveryPolicy
                 rich += $"<p><a href=\"{WebUtility.HtmlEncode(button.Url)}\">{WebUtility.HtmlEncode(button.Label)}</a></p>";
         }
         return new(content.Title, text, rich, capabilities.Markdown ? content.Markdown : null,
-            capabilities.InlineButtons ? buttons : [], capabilities.Attachments ? files : []);
+            capabilities.InlineButtons ? buttons : [], capabilities.Attachments ? files : [],
+            priority, content.Url);
     }
 }
 
