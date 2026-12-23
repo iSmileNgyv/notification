@@ -310,6 +310,45 @@ public sealed class PolicyTests
     }
 
     [Fact]
+    public async Task NtfyProvisionSubscriberCreatesReadOnlyAclAndTokenAsync()
+    {
+        var steps = new List<string>();
+        const string topic = "iso_0123456789abcdef0123456789abcdef";
+        using var handler = new TestHttp(async (request, ct) =>
+        {
+            var body = await request.Content!.ReadAsStringAsync(ct);
+            using var json = JsonDocument.Parse(body);
+            if (request.Method == HttpMethod.Put && request.RequestUri!.AbsolutePath == "/v1/users")
+            {
+                Assert.Equal("Bearer admin-tok", request.Headers.Authorization?.ToString());
+                Assert.Equal("sub_0123456789abcdef", json.RootElement.Str("username"));
+                steps.Add("create");
+                return new(HttpStatusCode.OK) { Content = new StringContent("""{"success":true}""") };
+            }
+            if (request.Method == HttpMethod.Post && request.RequestUri!.AbsolutePath == "/v1/users/access")
+            {
+                Assert.Equal("Bearer admin-tok", request.Headers.Authorization?.ToString());
+                Assert.Equal(topic, json.RootElement.Str("topic"));
+                Assert.Equal("ro", json.RootElement.Str("permission"));
+                steps.Add("acl");
+                return new(HttpStatusCode.OK) { Content = new StringContent("""{"success":true}""") };
+            }
+            if (request.Method == HttpMethod.Post && request.RequestUri!.AbsolutePath == "/v1/account/token")
+            {
+                Assert.Equal("Basic", request.Headers.Authorization?.Scheme);
+                steps.Add("token");
+                return new(HttpStatusCode.OK) { Content = new StringContent("""{"token":"tk_ro_abc"}""") };
+            }
+            throw new InvalidOperationException($"Unexpected request: {request.Method} {request.RequestUri}");
+        });
+        using var client = new HttpClient(handler);
+        var subscriber = await NtfyTransport.ProvisionSubscriberAsync(client, "https://ntfy.iso.com.az", "admin-tok", topic, TestContext.Token);
+        Assert.Equal(["create", "acl", "token"], steps);
+        Assert.Equal("sub_0123456789abcdef", subscriber.Username);
+        Assert.Equal("tk_ro_abc", subscriber.ReadToken);
+    }
+
+    [Fact]
     public void WebActionTokenBindsNoticeDeliveryActionUserAndIssuer()
     {
         var ids = new PrefixedIdGenerator(new TestClock(Now));

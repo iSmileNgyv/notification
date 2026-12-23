@@ -8,18 +8,20 @@ FROM node:22-alpine AS deps
 RUN apk add --no-cache git
 
 WORKDIR /app
-COPY package.json ./
-RUN npm install --omit=dev --no-audit --no-fund
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund
 
 FROM node:22-alpine
 
 WORKDIR /app
 
 COPY --from=deps /app/node_modules ./node_modules
-COPY package.json server.mjs message-store.mjs session-manager.mjs safe-logging.mjs reply-address.mjs ./
+COPY package.json package-lock.json server.mjs message-store.mjs session-manager.mjs safe-logging.mjs reply-address.mjs ./
 
 # Sessiya açarları burada qalır: konteyner yenilənəndə QR yenidən oxunmamalıdır.
 ENV WHATSAPP_SESSION_PATH=/data/sessions
+RUN mkdir -p /data/sessions && chown -R node:node /data /app
+USER node
 VOLUME ["/data"]
 
 EXPOSE 8090

@@ -8,6 +8,8 @@ services:
       POSTGRES_PASSWORD: ${NOTIFICATIONS_DB_PASSWORD:?Set NOTIFICATIONS_DB_PASSWORD}
     volumes:
       - notifications-db:/var/lib/postgresql/data
+    networks:
+      - internal
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U notifications -d notifications"]
       interval: 5s
@@ -22,6 +24,9 @@ services:
       - ./ntfy/server.yml:/etc/ntfy/server.yml:ro
       - ntfy-lib:/var/lib/ntfy
       - ntfy-cache:/var/cache/ntfy
+    networks:
+      - internal
+      - edge
     healthcheck:
       test: ["CMD-SHELL", "wget -q --tries=1 http://localhost:80/v1/health -O - | grep -Eo '\"healthy\"\\s*:\\s*true' || exit 1"]
       interval: 15s
@@ -34,13 +39,20 @@ services:
     environment:
       PORT: "8090"
       WHATSAPP_BRIDGE_TOKEN: ${WHATSAPP_BRIDGE_TOKEN:?Set WHATSAPP_BRIDGE_TOKEN}
-      WHATSAPP_INBOUND_URL: http://notifications:5090/v1/integrations/whatsapp/webhook/{account}
+      WHATSAPP_INBOUND_URL: http://notifications:8080/v1/integrations/whatsapp/webhook/{account}
       WHATSAPP_INBOUND_TOKEN: ${WHATSAPP_INBOUND_TOKEN:?Set WHATSAPP_INBOUND_TOKEN}
       WHATSAPP_INBOUND_SESSIONS: ${WHATSAPP_INBOUND_SESSIONS:-}
       WHATSAPP_ACCOUNT_IDS: ${WHATSAPP_ACCOUNT_IDS:-{}}
       WHATSAPP_SESSION_PATH: /data/sessions
     volumes:
       - whatsapp-sessions:/data/sessions
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8090/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
 
   notifications:
     build: .
@@ -49,7 +61,7 @@ services:
       notifications-db:
         condition: service_healthy
     environment:
-      ASPNETCORE_URLS: http://+:5090
+      ASPNETCORE_HTTP_PORTS: "8080"
       ConnectionStrings__notifications: Host=notifications-db;Port=5432;Database=notifications;Username=notifications;Password=${NOTIFICATIONS_DB_PASSWORD}
       Authentication__Authority: ${NOTIFICATIONS_AUTH_AUTHORITY:-https://auth.iso.com.az/realms/iso}
       Notifications__PublicUrl: ${NOTIFICATIONS_PUBLIC_URL:-https://notification.iso.com.az}
@@ -57,11 +69,27 @@ services:
       Notifications__EncryptionKey: ${NOTIFICATIONS_ENCRYPTION_KEY:?Set NOTIFICATIONS_ENCRYPTION_KEY (>=32 chars)}
       Notifications__Roles: ${NOTIFICATIONS_ROLES:-Api,Worker}
       Notifications__KeyPath: /data/keys
-      Notifications__StoragePath: /data/files
+      Notifications__StoragePath: /data/attachments
+      Notifications__CallbackOrigins__aihub__0: ${NOTIFICATIONS_AIHUB_CALLBACK_ORIGIN:-https://aihub.iso.com.az}
+      Notifications__AttachmentOrigins__aihub__0: ${NOTIFICATIONS_AIHUB_ATTACHMENT_ORIGIN:-https://aihub.iso.com.az}
     volumes:
       - notifications-data:/data
+    networks:
+      - internal
+      - edge
     ports:
-      - "127.0.0.1:5090:5090"
+      - "127.0.0.1:5090:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080 && printf \"GET /health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && grep -q \"200 OK\" <&3'"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+networks:
+  internal:
+    driver: bridge
+  edge:
+    external: true
 
 volumes:
   notifications-db:

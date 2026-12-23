@@ -378,7 +378,20 @@ public sealed class PostgresTests
         var clock = new TestClock(new(2026, 11, 27, 12, 0, 0, TimeSpan.Zero));
         var ntfy = new CaptureTransport("ntfy", inlineButtons: true);
         var callbacks = new ConcurrentQueue<(string Body, string Signature)>();
-        await using var app = new TestHost(clock, [ntfy], callbacks);
+        var ntfyAdminCalls = new ConcurrentQueue<(HttpMethod Method, string Path, string Body)>();
+        await using var app = new TestHost(clock, [ntfy], callbacks, async (request, token) =>
+        {
+            var raw = request.Content is null ? "" : await request.Content.ReadAsStringAsync(token);
+            if (request.RequestUri!.Host == "ntfy.iso.com.az")
+            {
+                ntfyAdminCalls.Enqueue((request.Method, request.RequestUri.AbsolutePath, raw));
+                return request.RequestUri.AbsolutePath == "/v1/account/token"
+                    ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"token":"tk_read_only_123"}""") }
+                    : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"success":true}""") };
+            }
+            callbacks.Enqueue((raw, Assert.Single(request.Headers.GetValues("X-Notify-Signature"))));
+            return new HttpResponseMessage(HttpStatusCode.NoContent);
+        });
         using var client = app.CreateClient();
 
         using var reg = await SendAsync(client, HttpMethod.Put, "/v1/systems/aihub",
@@ -395,7 +408,11 @@ public sealed class PostgresTests
         Assert.NotNull(topic);
         Assert.Matches("^iso_[0-9a-f]{32}$", topic);
         Assert.Equal($"ntfy://ntfy.iso.com.az/{topic}", linkBody.Str("deep_link"));
+        Assert.Equal("tk_read_only_123", linkBody.Str("read_token"));
+        Assert.StartsWith("sub_", linkBody.Str("subscriber_user"), StringComparison.Ordinal);
         Assert.Equal("active", linkBody.Str("status"));
+        Assert.Contains(ntfyAdminCalls, c => c.Method == HttpMethod.Post && c.Path == "/v1/users/access" &&
+            c.Body.Contains("\"permission\":\"ro\"", StringComparison.Ordinal));
 
         await using (var conn = new NpgsqlConnection(database.Connection))
         {
@@ -405,6 +422,7 @@ public sealed class PostgresTests
             var metadata = (string?)await cmd.ExecuteScalarAsync(ct);
             Assert.NotNull(metadata);
             Assert.Contains(topic, metadata, StringComparison.Ordinal);
+            Assert.DoesNotContain("tk_read_only_123", metadata, StringComparison.Ordinal);
         }
 
         using var sent = await SendAsync(client, HttpMethod.Post, "/v1/notifications", new
@@ -459,6 +477,11 @@ public sealed class PostgresTests
         // Tampered token must be rejected with 404 Not Found.
         using var tamperedPost = await client.PostAsync(approvePath + "x", null, ct);
         Assert.Equal(HttpStatusCode.NotFound, tamperedPost.StatusCode);
+
+        // Unlinking revokes the provisioned ntfy subscriber user.
+        using var unlinked = await SendAsync(client, HttpMethod.Delete, $"/v1/me/channels/{linkBody.Str("binding_id")}", null, null, ct);
+        Assert.Equal(HttpStatusCode.NoContent, unlinked.StatusCode);
+        Assert.Contains(ntfyAdminCalls, c => c.Method == HttpMethod.Delete && c.Path == "/v1/users");
     }
 
     [PostgresFact]

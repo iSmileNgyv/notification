@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Threading.RateLimiting;
 using JasperFx.CodeGeneration;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Notifications.Core;
@@ -90,6 +91,12 @@ builder.Services.AddDataProtection().SetApplicationName("notifications")
     .PersistKeysToFileSystem(new DirectoryInfo(builder.Configuration["Notifications:KeyPath"] ?? "data/keys"));
 builder.Services.AddProblemDetails();
 builder.Services.AddExceptionHandler<Problems>();
+builder.Services.Configure<ForwardedHeadersOptions>(options =>
+{
+    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    options.KnownIPNetworks.Clear();
+    options.KnownProxies.Clear();
+});
 builder.Services.ConfigureHttpJsonOptions(options =>
 {
     options.SerializerOptions.PropertyNamingPolicy = Wire.Json.PropertyNamingPolicy;
@@ -162,6 +169,7 @@ app.MapGet("/health", async (NotificationsDb db, CancellationToken ct) =>
 
 if (runsApi)
 {
+    app.UseForwardedHeaders();
     app.UseExceptionHandler();
     app.UseStatusCodePages(context => Results.Problem(statusCode: context.HttpContext.Response.StatusCode,
         extensions: new Dictionary<string, object?> { ["code"] = "request_failed",

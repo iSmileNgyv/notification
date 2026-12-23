@@ -1,11 +1,13 @@
 using System.Globalization;
 using System.Net.Mail;
 using System.Security.Cryptography;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using Notifications.Core;
 using Notifications.Host.Features.Inbound;
 using Notifications.Host.Persistence;
+using Notifications.Host.Transports;
 
 namespace Notifications.Host.Features.Users;
 
@@ -14,7 +16,7 @@ internal sealed record VerifyLink(string Code);
 internal sealed record DirectSend(string AccountId, string Address, string Title, string Text, string? BindingId = null);
 
 internal sealed partial class LinkService(NotificationsDb db, QueueWriter queue, DatabaseLocks locks,
-    ServiceConfiguration configuration, IPrefixedIdGenerator ids, TimeProvider clock)
+    ServiceConfiguration configuration, IPrefixedIdGenerator ids, TimeProvider clock, NtfyTransport ntfy)
 {
     [GeneratedRegex("^\\+[1-9][0-9]{6,14}$")]
     private static partial Regex Phone();
@@ -135,6 +137,16 @@ internal sealed partial class LinkService(NotificationsDb db, QueueWriter queue,
         var row = await db.Bindings.FindAsync([id], ct);
         if (row is null || row.UserId != user) throw ApiProblem.Missing();
         var active = row.Status is "active" or "blocked_by_user";
+        string? subscriberUser = null;
+        if (row.Channel == "ntfy" && row.Metadata is not null)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(row.Metadata);
+                subscriberUser = doc.RootElement.Str("subscriber_user");
+            }
+            catch (JsonException) { }
+        }
         row.Status = "disabled";
         row.Address = null;
         row.CodeHash = null;
@@ -142,6 +154,8 @@ internal sealed partial class LinkService(NotificationsDb db, QueueWriter queue,
         row.Metadata = null;
         if (active) await EmitAsync(row, "disabled", ct);
         else await db.SaveChangesAsync(ct);
+        if (subscriberUser is not null && configuration.Account(row.AccountId) is { } account)
+            await ntfy.RevokeSubscriberAsync(account, subscriberUser, ct);
     }
 
     private async Task<IResult> StartNtfyAsync(string user, string issuer, ChannelAccount account, CancellationToken ct)
@@ -151,22 +165,28 @@ internal sealed partial class LinkService(NotificationsDb db, QueueWriter queue,
         if (!Identity.WebLink(serverUrl) || !Uri.TryCreate(serverUrl, UriKind.Absolute, out var uri))
             throw ApiProblem.Invalid("ntfy_unconfigured");
 
+        var topic = $"iso_{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16))}";
+        var subscriber = await ntfy.ProvisionSubscriberAsync(account, topic, ct);
+
         await using var lease = await locks.AcquireAsync("bindings", ct);
         var now = clock.GetUtcNow();
         var id = ids.Create("bind");
-        var topic = $"iso_{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16))}";
         var host = uri.IsDefaultPort ? uri.IdnHost : FormattableString.Invariant($"{uri.IdnHost}:{uri.Port}");
         var basePath = uri.AbsolutePath.TrimEnd('/');
         var deepLink = $"ntfy://{host}{basePath}/{topic}";
         var binding = new Binding
         {
             Id = id, AccountId = account.Id, Channel = account.Channel, Address = topic, Issuer = issuer, UserId = user,
-            Status = "active", Metadata = Wire.Write(new { topic, subscribe_url = deepLink }),
+            Status = "active", Metadata = Wire.Write(new { topic, subscribe_url = deepLink, subscriber_user = subscriber.Username }),
             CreatedAt = now, ExpiresAt = now
         };
         db.Bindings.Add(binding);
         await EmitAsync(binding, "active", ct);
-        return Results.Json(new { binding_id = id, topic, deep_link = deepLink, status = "active" }, statusCode: 201);
+        return Results.Json(new
+        {
+            binding_id = id, topic, deep_link = deepLink, read_token = subscriber.ReadToken,
+            subscriber_user = subscriber.Username, status = "active"
+        }, statusCode: 201);
     }
 
     private async Task EmitAsync(Binding row, string status, CancellationToken ct)
